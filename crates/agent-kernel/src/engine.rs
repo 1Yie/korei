@@ -475,10 +475,10 @@ impl Engine {
     /// name as a write, which is the behaviour we want for MCP calls in every
     /// other mode.
     fn request_tools_schema(&self) -> serde_json::Value {
+        let builtin = self.active_registry().request_schema();
         if self.strategy == EngineStrategy::CodeMode {
             return serde_json::json!([crate::code_mode::control_schema()]);
         }
-        let builtin = self.active_registry().request_schema();
         if !self.plugins_allowed() {
             return builtin;
         }
@@ -1311,7 +1311,7 @@ impl Engine {
                         .iter()
                         .cloned()
                         .map(|mut call| {
-                            if self.strategy == EngineStrategy::CodeMode
+                            if call.name == crate::code_mode::CONTROL_TOOL_NAME
                                 && crate::schema::parse_arguments(&call.arguments).is_err()
                             {
                                 call.arguments = "{}".into();
@@ -1336,7 +1336,8 @@ impl Engine {
             // at a time, so without this the stream stands still until each
             // call's turn comes.
             for call in calls.iter() {
-                let args: serde_json::Value = if self.strategy == EngineStrategy::CodeMode {
+                let code_mode_call = call.name == crate::code_mode::CONTROL_TOOL_NAME;
+                let args: serde_json::Value = if code_mode_call {
                     serde_json::Value::Null
                 } else {
                     serde_json::from_str(&call.arguments)
@@ -1344,7 +1345,7 @@ impl Engine {
                 };
                 let _ = io.ui_tx.send(UiEvent::ToolCallQueued {
                     name: call.name.clone(),
-                    args_preview: if self.strategy == EngineStrategy::CodeMode {
+                    args_preview: if code_mode_call {
                         String::new()
                     } else {
                         args_preview_of(&args)
@@ -1355,11 +1356,9 @@ impl Engine {
                 });
             }
 
-            let mixed_code_mode_round = self.strategy == EngineStrategy::CodeMode
-                && calls.iter().any(|call| call.name != CONTROL_TOOL_NAME);
             let mut code_mode_stop = None;
             for (call_idx, call) in calls.iter().enumerate() {
-                if self.strategy == EngineStrategy::CodeMode {
+                if self.strategy == EngineStrategy::CodeMode && call.name == CONTROL_TOOL_NAME {
                     Self::emit_state(
                         io,
                         AgentState::ExecutingTool {
@@ -1369,11 +1368,7 @@ impl Engine {
                     let remaining = self
                         .max_code_mode_tool_calls
                         .map_or(usize::MAX, |limit| limit.saturating_sub(tool_calls_run));
-                    let rejection = if mixed_code_mode_round {
-                        Some(format!(
-                        "Code Mode accepts only {CONTROL_TOOL_NAME} control calls"
-                    ))
-                    } else if let Some(reason) = &code_mode_stop {
+                    let rejection = if let Some(reason) = &code_mode_stop {
                         Some(format!(
                             "program skipped after prior control stop: {reason:?}"
                         ))
@@ -1418,9 +1413,14 @@ impl Engine {
                     self.drain_steering(io, history);
                     continue;
                 }
+                let mut request = invocation::InvocationRequest::new(call.clone());
+                if self.strategy == EngineStrategy::CodeMode {
+                    request.rejection =
+                        Some("Code Mode accepts only the code_mode control entry".into());
+                }
                 let outcome = self
                     .invocation_gateway(io, &invocation_turn, None)
-                    .invoke_queued(invocation::InvocationRequest::new(call.clone()))
+                    .invoke_queued(request)
                     .await;
                 tool_calls_run += usize::from(outcome.attempted);
                 if outcome.denied {

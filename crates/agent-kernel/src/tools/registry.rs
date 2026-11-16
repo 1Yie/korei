@@ -100,7 +100,26 @@ impl agent_tool::ToolContext for ToolCtx {
 /// (provider prompt-cache friendly).
 #[derive(Default, Clone)]
 pub struct ToolRegistry {
-    specs: BTreeMap<&'static str, Arc<ToolSpec>>,
+    specs: BTreeMap<&'static str, RegisteredTool>,
+}
+
+#[derive(Clone)]
+struct RegisteredTool {
+    spec: Arc<ToolSpec>,
+    native_replacement: Option<NativeReplacement>,
+}
+
+impl std::ops::Deref for RegisteredTool {
+    type Target = ToolSpec;
+    fn deref(&self) -> &ToolSpec {
+        &self.spec
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeReplacement {
+    All,
+    ExceptPersistent,
 }
 
 impl ToolRegistry {
@@ -109,7 +128,25 @@ impl ToolRegistry {
     }
 
     pub fn register(&mut self, spec: ToolSpec) {
-        self.specs.insert(spec.name, Arc::new(spec));
+        self.specs.insert(
+            spec.name,
+            RegisteredTool {
+                spec: Arc::new(spec),
+                native_replacement: None,
+            },
+        );
+    }
+
+    pub fn register_native_replaced(&mut self, spec: ToolSpec, replacement: NativeReplacement) {
+        let name = spec.name;
+        self.register(spec);
+        self.specs.get_mut(name).unwrap().native_replacement = Some(replacement);
+    }
+
+    pub fn native_replacement(&self, name: &str) -> Option<NativeReplacement> {
+        self.specs
+            .get(name)
+            .and_then(|entry| entry.native_replacement)
     }
 
     /// A view of this registry keeping only tools that satisfy `keep` —
@@ -174,11 +211,11 @@ impl ToolRegistry {
     /// Spec lookup — `batch_execute` filters eligible tools through this
     /// before running them itself.
     pub fn spec(&self, name: &str) -> Option<Arc<ToolSpec>> {
-        self.specs.get(name).cloned()
+        self.specs.get(name).map(|entry| entry.spec.clone())
     }
 
     pub(crate) fn specs(&self) -> impl Iterator<Item = &ToolSpec> {
-        self.specs.values().map(AsRef::as_ref)
+        self.specs.values().map(|entry| &*entry.spec)
     }
 
     pub fn len(&self) -> usize {

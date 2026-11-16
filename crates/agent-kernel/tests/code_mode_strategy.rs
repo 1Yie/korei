@@ -87,7 +87,7 @@ impl CodeModeHandler for FakeHost {
                         phase,
                         request_id: None,
                         summary: summary.into(),
-                        console: None,
+                        display: None,
                         ok,
                     }
                     .into_ui_event()
@@ -292,7 +292,8 @@ async fn control_uses_borrowed_host_gateway_and_only_projection_enters_history()
     let mut h = Harness::new(FakeHost::default(), vec![vec![program(0, 1)]]);
     assert_eq!(h.run().await.unwrap().tool_calls_run, 1);
     assert_eq!(h.capabilities.load(Ordering::Relaxed), 1);
-    assert_eq!(h.provider.tool_names.lock().unwrap()[0], ["code_mode"]);
+    let names = h.provider.tool_names.lock().unwrap()[0].clone();
+    assert_eq!(names, ["code_mode"], "{names:?}");
     assert!(h.history.iter().all(|message| !message
         .content
         .as_deref()
@@ -364,8 +365,6 @@ async fn invalid_oversize_mixed_and_direct_calls_never_reach_handler_or_capabili
             "code_mode",
             json!({"code":"x".repeat(65536),"params":{}}).to_string(),
         )],
-        vec![program(0, 1), call(1, "probe", "{}")],
-        vec![call(0, "probe", "{}")],
     ];
     for calls in cases {
         let count = calls.len();
@@ -387,6 +386,40 @@ async fn invalid_oversize_mixed_and_direct_calls_never_reach_handler_or_capabili
             .flat_map(|m| m.tool_calls.iter().flatten())
             .all(|c| c.arguments.len() <= agent_tool::schema::MAX_ARGUMENT_BYTES));
     }
+}
+
+#[tokio::test]
+async fn an_ordinary_tool_runs_without_entering_code_mode() {
+    let mut h = Harness::new(FakeHost::default(), vec![vec![call(0, "probe", "{}")]]);
+    h.engine.set_strategy(EngineStrategy::ReAct);
+    assert_eq!(h.run().await.unwrap().tool_calls_run, 1);
+    assert_eq!(h.capabilities.load(Ordering::Relaxed), 1);
+    assert!(h.host.remaining.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn code_mode_rejects_an_ordinary_tool_in_the_same_round() {
+    let mut h = Harness::new(
+        FakeHost::default(),
+        vec![vec![program(0, 1), call(1, "probe", "{}")]],
+    );
+    assert_eq!(h.run().await.unwrap().tool_calls_run, 1);
+    assert_eq!(h.capabilities.load(Ordering::Relaxed), 1);
+    assert_eq!(h.host.remaining.lock().unwrap().len(), 1);
+    let rejected = h
+        .history
+        .iter()
+        .find(|message| message.tool_call_id.as_deref() == Some("outer_1"))
+        .unwrap();
+    assert_eq!(rejected.is_error, Some(true));
+    assert!(
+        rejected
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("only the code_mode control entry"),
+        "{rejected:?}"
+    );
 }
 
 #[tokio::test]
@@ -549,7 +582,24 @@ fn control_schema_is_neutral_and_matches_approved_model_text() {
         "Optional requested execution limits, clamped to host limits."
     );
     assert_eq!(function["description"],
-        "Carry out this turn as one code_mode program. Browsing, todos, and file edits inside it share one private workspace and are not separate tool calls. The JSON result is the only record that comes back into context. File edits stay private until they are published.\nDiscover tools with tools.list({cursor: null}), read one schema with tools.describe(name), and invoke it with await tools.call(name, args). Use params for input data and console for bounded diagnostics. Files, network, environment, and module loading are available only through authorized tools.\nA human refusal ends this program and returns control to the model.");
+        "Execute a JavaScript program for workspace work, including individual reads, edits, and commands. Native APIs: await fs.readDir(path) returns entry names; await fs.readText(path) returns UTF-8 text; await fs.writeText(path, content) writes text; await process.run({program, args, cwd, timeoutMs}) returns stdout, stderr, and exitCode. Process args, cwd, and timeoutMs are optional; no shell is implicit. Use JavaScript for traversal, filtering, and data transformation.\nUse tools.list(null), tools.describe(name), and tools.call(name, args) for external services, interaction, and specialized capabilities without a native equivalent. Await effects before returning JSON. params contains program inputs; console.log and console.error emit diagnostics. Imports, require, Node globals, and ambient filesystem access are unavailable.\nsummary describes intent and expected_effect predicts a result; neither claims completion. File edits remain private until the host publishes them. Errors, timeouts, or cancellation may require a user publication decision. A human refusal ends the program and returns control to the model.");
+    assert_eq!(
+        function["parameters"]["properties"]["summary"]["description"],
+        "What this program will do."
+    );
+    assert_eq!(
+        function["parameters"]["properties"]["expected_effect"]["description"],
+        "The result this program is expected to produce."
+    );
+    let with_intent = CodeModeRequest::parse(
+        r#"{"code":"return 1","params":{},"summary":"count","expected_effect":"1"}"#,
+    )
+    .unwrap();
+    assert_eq!(with_intent.summary, "count");
+    assert_eq!(with_intent.expected_effect, "1");
+    let omitted = CodeModeRequest::parse(r#"{"code":"return 1","params":{}}"#).unwrap();
+    assert!(omitted.summary.is_empty());
+    assert!(omitted.expected_effect.is_empty());
     let encoded = schema.to_string();
     for vendor_field in ["input_schema", "strict", "allowed_callers", "defer_loading"] {
         assert!(!encoded.contains(vendor_field));

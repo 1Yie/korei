@@ -39,7 +39,7 @@ impl CodeModePhase {
 
 /// Emit Started before progress. Finished is unique and follows completion
 /// drain, artifact finalization and terminal audit, even on cancellation.
-/// Summary/console contain bounded diagnostics or opaque artifact references;
+/// Summary/display contain bounded diagnostics or opaque artifact references;
 /// raw capability outputs belong in host-owned artifacts.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CodeModeEvent {
@@ -48,7 +48,7 @@ pub struct CodeModeEvent {
     /// Optional inner bridge/approval request identity.
     pub request_id: Option<u64>,
     pub summary: String,
-    pub console: Option<String>,
+    pub display: Option<serde_json::Value>,
     /// Present only on Finished. False includes partial failures.
     pub ok: Option<bool>,
 }
@@ -56,10 +56,10 @@ pub struct CodeModeEvent {
 impl CodeModeEvent {
     pub fn into_ui_event(self) -> Result<UiEvent, &'static str> {
         if self.summary.len() > MAX_CODE_MODE_TEXT_BYTES
-            || self
-                .console
-                .as_ref()
-                .is_some_and(|text| text.len() > MAX_CODE_MODE_TEXT_BYTES)
+            || self.display.as_ref().is_some_and(|value| {
+                serde_json::to_vec(value)
+                    .map_or(true, |bytes| bytes.len() > MAX_CODE_MODE_TEXT_BYTES)
+            })
         {
             return Err("Code Mode event text exceeds limit");
         }
@@ -114,7 +114,7 @@ mod tests {
             phase: CodeModePhase::Started,
             request_id: None,
             summary: "started".into(),
-            console: None,
+            display: None,
             ok: None,
         };
         let UiEvent::Custom { kind, payload } = event.clone().into_ui_event().unwrap() else {

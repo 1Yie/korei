@@ -22,6 +22,7 @@ use crate::tools::registry::{ToolClass, ToolSpec};
 pub const AUDIT_IO_BUDGET: Duration = Duration::from_secs(5);
 const MAX_AUDIT_RESULT_BYTES: usize = 16 * 1024;
 const MAX_METADATA_BYTES: usize = 1024;
+const MANAGED_SERVICE_DESCRIPTION: &str = "Start a managed shell service that stays available across Code Mode calls. Set persistent to true. Use process.run for finite commands; use service to inspect, interact with, or stop the service.";
 
 pub(super) struct TerminalGuard {
     pub(super) ui: crate::channels::UiSink,
@@ -249,6 +250,7 @@ pub struct InvocationGateway<'turn> {
     parent: Option<String>,
     deadline: Option<Instant>,
     scope: Option<&'turn InvocationScope>,
+    native: Option<(Arc<ToolSpec>, &'static str)>,
 }
 
 impl Engine {
@@ -272,6 +274,7 @@ impl Engine {
             parent: None,
             deadline: None,
             scope: None,
+            native: None,
         }
     }
 }
@@ -316,6 +319,25 @@ fn plugin_description(value: Value) -> Result<ToolDescription, String> {
 }
 
 impl<'turn> InvocationGateway<'turn> {
+    pub async fn invoke_native(
+        &self,
+        request: InvocationRequest,
+        spec: ToolSpec,
+        policy_name: &'static str,
+    ) -> InvocationOutcome {
+        let gateway = Self {
+            engine: self.engine,
+            io: self.io,
+            turn: self.turn,
+            audit: self.audit,
+            parent: self.parent.clone(),
+            deadline: self.deadline,
+            scope: self.scope,
+            native: Some((Arc::new(spec), policy_name)),
+        };
+        gateway.invoke_queued(request).await
+    }
+
     pub fn with_scope(mut self, scope: &'turn InvocationScope) -> Self {
         self.scope = Some(scope);
         self
@@ -393,11 +415,25 @@ impl<'turn> InvocationGateway<'turn> {
         let mut names = HashSet::new();
         for spec in registry.specs() {
             let name = spec.name;
+            if self.parent.as_deref() == Some(crate::code_mode::CONTROL_TOOL_NAME)
+                && registry.native_replacement(name)
+                    == Some(crate::tools::registry::NativeReplacement::All)
+            {
+                names.insert(name.into());
+                continue;
+            }
             names.insert(name.to_string());
             tools.push(ToolMetadata {
                 name: name.to_string(),
                 description: clipped(
-                    spec.schema["description"].as_str().unwrap_or(""),
+                    if self.parent.as_deref() == Some(crate::code_mode::CONTROL_TOOL_NAME)
+                        && registry.native_replacement(name)
+                            == Some(crate::tools::registry::NativeReplacement::ExceptPersistent)
+                    {
+                        MANAGED_SERVICE_DESCRIPTION
+                    } else {
+                        spec.schema["description"].as_str().unwrap_or("")
+                    },
                     MAX_METADATA_BYTES,
                 ),
                 readonly: spec.readonly,
@@ -450,7 +486,56 @@ impl<'turn> InvocationGateway<'turn> {
         registry: &crate::tools::registry::ToolRegistry,
         name: &str,
     ) -> Result<ResolvedTool, String> {
+        if let Some((spec, policy_name)) = &self.native {
+            if self.engine.registry_full.spec(policy_name).is_some()
+                && registry.spec(policy_name).is_none()
+            {
+                return Err(format!(
+                    "native operation is unavailable in the current agent mode: {name}"
+                ));
+            }
+            return if name == spec.name {
+                Ok(ResolvedTool::Builtin(spec.clone()))
+            } else {
+                Err("native operation identity cannot be changed by a hook".into())
+            };
+        }
+        if self.parent.as_deref() == Some(crate::code_mode::CONTROL_TOOL_NAME)
+            && registry.native_replacement(name)
+                == Some(crate::tools::registry::NativeReplacement::All)
+        {
+            return Err(format!(
+                "`{name}` is a native Code Mode capability; use fs or process"
+            ));
+        }
         if let Some(spec) = registry.spec(name) {
+            if self.parent.as_deref() == Some(crate::code_mode::CONTROL_TOOL_NAME)
+                && registry.native_replacement(name)
+                    == Some(crate::tools::registry::NativeReplacement::ExceptPersistent)
+            {
+                let mut schema = spec.schema.clone();
+                schema["description"] = Value::String(MANAGED_SERVICE_DESCRIPTION.into());
+                schema["parameters"]["properties"]["persistent"] =
+                    serde_json::json!({"type":"boolean","const":true});
+                if let Some(required) = schema["parameters"]["required"].as_array_mut() {
+                    if !required.iter().any(|value| value == "persistent") {
+                        required.push(Value::String("persistent".into()));
+                    }
+                } else {
+                    schema["parameters"]["required"] = serde_json::json!(["persistent"]);
+                }
+                return Ok(ResolvedTool::Builtin(Arc::new(ToolSpec {
+                    name: spec.name,
+                    schema,
+                    readonly: spec.readonly,
+                    class: spec.class,
+                    network: spec.network,
+                    staged: spec.staged,
+                    review: spec.review.clone(),
+                    cancel_aware: spec.cancel_aware,
+                    exec: spec.exec.clone(),
+                })));
+            }
             return Ok(ResolvedTool::Builtin(spec));
         }
         if self.engine.plugins_allowed() {
@@ -482,6 +567,7 @@ impl<'turn> InvocationGateway<'turn> {
         let unchanged = match (resolved, &current) {
             (ResolvedTool::Builtin(before), ResolvedTool::Builtin(after)) => {
                 Arc::ptr_eq(before, after)
+                    || (Arc::ptr_eq(&before.exec, &after.exec) && before.schema == after.schema)
             }
             (
                 ResolvedTool::Plugin {
@@ -518,15 +604,19 @@ impl<'turn> InvocationGateway<'turn> {
             .permissions
             .read()
             .unwrap_or_else(|e| e.into_inner());
+        let policy_name = self
+            .native
+            .as_ref()
+            .map_or(call.name.as_str(), |(_, name)| *name);
         let decision = gate.decide(
-            &call.name,
+            policy_name,
             resolved.class(),
             resolved.readonly(),
             risk,
             diff,
         );
         let decision = match action {
-            Some(action) => gate.escalate(&call.name, action, decision, diff),
+            Some(action) => gate.escalate(policy_name, action, decision, diff),
             None => decision,
         };
         match decision {
@@ -580,7 +670,7 @@ impl<'turn> InvocationGateway<'turn> {
                 ui: self.io.ui_tx.clone(),
                 call: request.call.clone(),
                 parent: self.parent.clone(),
-                finished: false,
+                finished: self.native.is_some(),
             };
             let started = Instant::now();
             let mut outcome = InvocationOutcome {
@@ -717,22 +807,24 @@ impl<'turn> InvocationGateway<'turn> {
                     }
                 }
             }
-            let _ = self.io.ui_tx.send(UiEvent::ToolCallFinished {
-                call_id: request.call.id.clone(),
-                name: request.call.name.clone(),
-                ok: outcome.ok(),
-                content: if matches!(
-                    outcome.audit.stop_reason,
-                    Some(InvocationStopReason::ApprovalTimedOut { .. })
-                ) {
-                    super::APPROVAL_TIMEOUT_UI.to_string()
-                } else {
-                    clipped(&outcome.content, MAX_AUDIT_RESULT_BYTES)
-                },
-                ui_type: outcome.ui_type.clone(),
-                parent: self.parent.clone(),
-                child_id: None,
-            });
+            if self.native.is_none() {
+                let _ = self.io.ui_tx.send(UiEvent::ToolCallFinished {
+                    call_id: request.call.id.clone(),
+                    name: request.call.name.clone(),
+                    ok: outcome.ok(),
+                    content: if matches!(
+                        outcome.audit.stop_reason,
+                        Some(InvocationStopReason::ApprovalTimedOut { .. })
+                    ) {
+                        super::APPROVAL_TIMEOUT_UI.to_string()
+                    } else {
+                        clipped(&outcome.content, MAX_AUDIT_RESULT_BYTES)
+                    },
+                    ui_type: outcome.ui_type.clone(),
+                    parent: self.parent.clone(),
+                    child_id: None,
+                });
+            }
             terminal.finished = true;
             outcome
         }
@@ -937,6 +1029,7 @@ impl<'turn> InvocationGateway<'turn> {
                             parent: Some(parent),
                             deadline: Some(self.deadline().map_or(request.deadline, |d| d.min(request.deadline))),
                             scope: self.scope,
+                            native: None,
                         };
                         let outcome = gateway.invoke(InvocationRequest {
                             call: request.call, metadata, observation_only: true, rejection: request.rejection,
@@ -1171,13 +1264,15 @@ impl<'turn> InvocationGateway<'turn> {
         outcome.attempted = true;
         let registry = self.engine.active_registry();
         let args = crate::schema::parse_arguments(&original.arguments)?;
-        let _ = self.io.ui_tx.send(UiEvent::ToolCallStarted {
-            name: original.name.clone(),
-            args_preview: args_preview_of(&args),
-            call_id: original.id.clone(),
-            parent: self.parent.clone(),
-            child_id: None,
-        });
+        if self.native.is_none() {
+            let _ = self.io.ui_tx.send(UiEvent::ToolCallStarted {
+                name: original.name.clone(),
+                args_preview: args_preview_of(&args),
+                call_id: original.id.clone(),
+                parent: self.parent.clone(),
+                child_id: None,
+            });
+        }
         let initial = self.resolve(&registry, &original.name)?;
         if observation_only && (initial.class() != Some(ToolClass::Observation) || initial.staged())
         {
@@ -1190,6 +1285,12 @@ impl<'turn> InvocationGateway<'turn> {
         self.active(self.hooks().run_before_tool(self.ctx(), &mut call), outcome)
             .await??;
         call.id.clone_from(&original.id);
+        if self.native.is_some()
+            && (call.name != original.name || call.arguments != original.arguments)
+        {
+            outcome.status = InvocationStatus::Denied;
+            return Err("native operation arguments cannot be rewritten by a hook".into());
+        }
         if call.name.len() > MAX_METADATA_BYTES {
             return Err("tool name exceeds invocation limit".into());
         }
@@ -1199,6 +1300,17 @@ impl<'turn> InvocationGateway<'turn> {
         outcome.audit.reviewed_call = Some(call.clone());
         let args = crate::schema::parse_arguments(&call.arguments)?;
         let registry = self.engine.active_registry();
+        if self.native.is_none()
+            && self.parent.as_deref() == Some(crate::code_mode::CONTROL_TOOL_NAME)
+            && registry.native_replacement(&call.name)
+                == Some(crate::tools::registry::NativeReplacement::ExceptPersistent)
+            && args.get("persistent").and_then(Value::as_bool) != Some(true)
+        {
+            outcome.status = InvocationStatus::Denied;
+            return Err(
+                "finite commands require process.run; bash requires persistent:true".into(),
+            );
+        }
         let resolved = self.resolve(&registry, &call.name)?;
         if observation_only
             && (resolved.class() != Some(ToolClass::Observation) || resolved.staged())
@@ -1301,9 +1413,13 @@ impl<'turn> InvocationGateway<'turn> {
             self.check_cancel(outcome)?;
             if let Some(reason) = self
                 .active(
-                    self.engine
-                        .policy
-                        .before_dispatch(self.ctx(), &call.name, readonly),
+                    self.engine.policy.before_dispatch(
+                        self.ctx(),
+                        self.native
+                            .as_ref()
+                            .map_or(call.name.as_str(), |(_, name)| *name),
+                        readonly,
+                    ),
                     outcome,
                 )
                 .await?

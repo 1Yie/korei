@@ -26,6 +26,12 @@ pub struct CodeModeRequest {
     pub code: String,
     pub params: Value,
     pub limits: Option<Map<String, Value>>,
+    /// What this program is about to do. Empty when the model omitted it.
+    #[serde(default)]
+    pub summary: String,
+    /// What the model expects the program to produce. Not an execution result.
+    #[serde(default)]
+    pub expected_effect: String,
 }
 
 impl CodeModeRequest {
@@ -42,12 +48,14 @@ pub fn control_schema() -> Value {
         "type": "function",
         "function": {
             "name": CONTROL_TOOL_NAME,
-            "description": "Carry out this turn as one code_mode program. Browsing, todos, and file edits inside it share one private workspace and are not separate tool calls. The JSON result is the only record that comes back into context. File edits stay private until they are published.\nDiscover tools with tools.list({cursor: null}), read one schema with tools.describe(name), and invoke it with await tools.call(name, args). Use params for input data and console for bounded diagnostics. Files, network, environment, and module loading are available only through authorized tools.\nA human refusal ends this program and returns control to the model.",
+            "description": "Execute a JavaScript program for workspace work, including individual reads, edits, and commands. Native APIs: await fs.readDir(path) returns entry names; await fs.readText(path) returns UTF-8 text; await fs.writeText(path, content) writes text; await process.run({program, args, cwd, timeoutMs}) returns stdout, stderr, and exitCode. Process args, cwd, and timeoutMs are optional; no shell is implicit. Use JavaScript for traversal, filtering, and data transformation.\nUse tools.list(null), tools.describe(name), and tools.call(name, args) for external services, interaction, and specialized capabilities without a native equivalent. Await effects before returning JSON. params contains program inputs; console.log and console.error emit diagnostics. Imports, require, Node globals, and ambient filesystem access are unavailable.\nsummary describes intent and expected_effect predicts a result; neither claims completion. File edits remain private until the host publishes them. Errors, timeouts, or cancellation may require a user publication decision. A human refusal ends the program and returns control to the model.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "code": {"type": "string", "description": "JavaScript async function body."},
                     "params": {"description": "JSON input data available through the params binding."},
+                    "summary": {"type": "string", "description": "What this program will do."},
+                    "expected_effect": {"type": "string", "description": "The result this program is expected to produce."},
                     "limits": {
                         "type": "object",
                         "description": "Optional requested execution limits, clamped to host limits."
