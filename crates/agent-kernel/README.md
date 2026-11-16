@@ -61,8 +61,12 @@ optional inner request correlation. Emit start before progress. The host owns
 the execution ledger, admission stop, cancellation, gateway completion drain,
 artifact finalization and terminal audit; only after these complete may it emit
 its unique execution finished event and return. The kernel awaits handler
-cleanup cooperatively and emits outer finished after return. Console/summary
-carry bounded diagnostics and opaque artifact references, never full raw tool
+cleanup cooperatively and emits outer finished after return.
+
+Nested execution scopes may supply their own execution identity and audit sink.
+They inherit the parent scope's permission context, deadline and cancellation
+constraints; closing a nested execution closes only its own lifetime.
+Console/summary carry bounded diagnostics and opaque artifact references, never full raw tool
 outputs. The kernel implements this contract and channel, not a VM or sandbox.
 
 ## Invocation gateway

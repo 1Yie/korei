@@ -33,6 +33,7 @@ pub(crate) struct ScopeBinding {
     pub audit: Option<Arc<dyn AuditSink>>,
     pub deadline: Option<Instant>,
     pub lifetime: Arc<ExecutionLifetime>,
+    parent: Option<Arc<ScopeBinding>>,
 }
 
 /// Services built for a child's fresh ToolCtx by the trusted host.
@@ -51,6 +52,9 @@ pub(crate) struct InvocationParent(pub String);
 
 impl ScopeBinding {
     pub fn check_open(&self) -> Result<(), String> {
+        if let Some(parent) = &self.parent {
+            parent.check_open()?;
+        }
         if self
             .deadline
             .is_some_and(|d| tokio::time::Instant::now().into_std() >= d)
@@ -85,6 +89,7 @@ impl ScopeBinding {
             audit: self.audit.clone(),
             deadline: self.deadline,
             lifetime: self.lifetime.clone(),
+            parent: self.parent.clone(),
         })
     }
 }
@@ -105,6 +110,7 @@ impl InvocationScope {
             audit,
             deadline,
             lifetime: Arc::new(ExecutionLifetime::default()),
+            parent: ctx.ext.get::<ScopeBinding>(),
         });
         let mut ctx = ctx.with_cancel(binding.lifetime.cancel.clone());
         ctx.ext.insert(binding.clone());
@@ -233,4 +239,49 @@ impl Drop for ExecutionLease {
 /// Whether UI state mirroring must leave hook dispatch to the scoped owner.
 pub fn is_invocation_scoped(ctx: &ToolCtx) -> bool {
     ctx.ext.get::<ScopeBinding>().is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope(ctx: Arc<ToolCtx>, execution: &str, deadline: Option<Instant>) -> InvocationScope {
+        InvocationScope::new(
+            ctx,
+            InvocationIdentity {
+                execution_id: execution.into(),
+                agent_id: execution.into(),
+                session_id: "session".into(),
+                trace_id: None,
+                parent_call_id: None,
+            },
+            HookChain::new(),
+            None,
+            None,
+            deadline,
+        )
+    }
+
+    #[tokio::test]
+    async fn nested_execution_close_preserves_parent_and_inherits_parent_cancel() {
+        let parent = scope(Arc::new(ToolCtx::new()), "parent", None);
+        let child = scope(parent.ctx().clone(), "child", None);
+        assert_eq!(child.binding.identity.execution_id, "child");
+        child.close().await.unwrap();
+        assert!(parent.binding.check_open().is_ok());
+        let child = scope(parent.ctx().clone(), "sibling", None);
+        parent.cancel();
+        assert!(child.binding.check_open().is_err());
+    }
+
+    #[tokio::test]
+    async fn nested_execution_cannot_extend_parent_deadline() {
+        let parent = scope(
+            Arc::new(ToolCtx::new()),
+            "parent",
+            Some(Instant::now() - Duration::from_millis(1)),
+        );
+        let child = scope(parent.ctx().clone(), "child", None);
+        assert!(child.binding.check_open().is_err());
+    }
 }

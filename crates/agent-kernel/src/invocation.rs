@@ -373,6 +373,16 @@ impl<'turn> InvocationGateway<'turn> {
         );
         self
     }
+
+    /// Nest this gateway's calls under a parent tool. The UI matches `parent`
+    /// to that tool's row and draws the calls inside it.
+    pub fn with_parent(mut self, parent: impl Into<String>) -> Self {
+        let parent = parent.into();
+        if !parent.is_empty() {
+            self.parent = Some(parent);
+        }
+        self
+    }
     /// Compact metadata only; schemas are obtained one at a time with `describe`.
     pub fn list(&self) -> Result<Vec<ToolMetadata>, String> {
         if let Some(binding) = self.binding() {
@@ -739,9 +749,7 @@ impl<'turn> InvocationGateway<'turn> {
             return Err("invocation deadline exceeded".into());
         }
         if self.io.cancel.load(std::sync::atomic::Ordering::Relaxed)
-            || self
-                .binding()
-                .is_some_and(|b| b.lifetime.cancel.load(std::sync::atomic::Ordering::Acquire))
+            || self.binding().is_some_and(|b| b.check_open().is_err())
         {
             outcome.status = InvocationStatus::Cancelled;
             outcome.audit.stop_reason = Some(InvocationStopReason::Cancelled);
