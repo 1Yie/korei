@@ -292,6 +292,15 @@ async fn control_uses_borrowed_host_gateway_and_only_projection_enters_history()
     let mut h = Harness::new(FakeHost::default(), vec![vec![program(0, 1)]]);
     assert_eq!(h.run().await.unwrap().tool_calls_run, 1);
     assert_eq!(h.capabilities.load(Ordering::Relaxed), 1);
+    let archived = h
+        .history
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .next()
+        .unwrap();
+    assert!(!archived.arguments.contains("return params"));
+    assert!(!archived.arguments.contains("attempts"));
+    assert!(CodeModeRequest::parse(&archived.arguments).is_ok());
     let names = h.provider.tool_names.lock().unwrap()[0].clone();
     assert_eq!(names, ["code_mode"], "{names:?}");
     assert!(h.history.iter().all(|message| !message
@@ -773,4 +782,25 @@ async fn host_overreport_is_a_contract_error_and_stops_later_programs() {
         .content
         .as_deref()
         .is_some_and(|text| text.contains("effects may have occurred"))));
+}
+
+#[tokio::test]
+async fn session_capacity_stops_retry_and_pairs_pending_calls() {
+    let mut h = Harness::new(
+        FakeHost {
+            stop: Some(InvocationStopReason::SessionCapacity),
+            ..Default::default()
+        },
+        vec![vec![program(0, 1), program(1, 1)]],
+    );
+    assert!(h.run().await.is_err());
+    assert_eq!(h.host.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        h.history
+            .iter()
+            .filter(|m| m.tool_call_id.is_some())
+            .count(),
+        2
+    );
+    assert_eq!(h.provider.calls.lock().unwrap().len(), 1);
 }

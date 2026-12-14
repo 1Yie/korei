@@ -76,6 +76,12 @@ pub trait TurnPolicy: Send + Sync {
     /// this one (the contracts are per-turn).
     fn begin_turn(&self);
 
+    /// A product declaration closes ordinary dispatch. The quiet-round check
+    /// can still reopen work by clearing the declaration and returning Nudge.
+    fn terminal_report(&self, _mode: &str) -> Option<String> {
+        None
+    }
+
     /// Called for each tool call that cleared permission and is about to run.
     /// `is_readonly` lets a policy snapshot state lazily before the first
     /// write. Returns `Some(message)` to refuse the call: the engine reports the

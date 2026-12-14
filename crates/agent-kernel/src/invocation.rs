@@ -107,10 +107,16 @@ pub enum InvocationStatus {
 /// verdict for the identified human approval request.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum InvocationStopReason {
-    UserRejected { request_id: u64 },
+    UserRejected {
+        request_id: u64,
+    },
     PolicyDenied,
-    ApprovalTimedOut { request_id: Option<u64> },
+    ApprovalTimedOut {
+        request_id: Option<u64>,
+    },
     InvocationDeadline,
+    /// The host cannot admit more work in this session. Retrying is futile.
+    SessionCapacity,
     Cancelled,
 }
 
@@ -1260,6 +1266,15 @@ impl<'turn> InvocationGateway<'turn> {
             } else {
                 error
             });
+        }
+        if self
+            .engine
+            .policy
+            .terminal_report(&self.engine.agent_mode())
+            .is_some()
+        {
+            outcome.status = InvocationStatus::Denied;
+            return Err("turn already settled".into());
         }
         outcome.attempted = true;
         let registry = self.engine.active_registry();

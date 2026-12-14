@@ -10,6 +10,15 @@ use crate::{
 };
 
 pub const CONTROL_TOOL_NAME: &str = "code_mode";
+/// Keep a valid protocol envelope for replay. Only the live request and the
+/// host's execution artifacts should carry executable source or input data.
+pub fn history_call(mut call: ToolCall) -> ToolCall {
+    if call.name == CONTROL_TOOL_NAME {
+        call.arguments = r#"{"code":"/* archived program */","params":null}"#.into();
+    }
+    call
+}
+
 pub const MAX_MODEL_RESULT_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

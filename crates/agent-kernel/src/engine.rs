@@ -1259,44 +1259,20 @@ impl Engine {
                         after_final,
                     } => (before_final, after_final),
                 };
-                for effect in before_final {
-                    land_effect(effect, history, io);
-                }
-                let mut final_text = final_text;
-                self.hooks.run_on_response(&mut final_text).await;
-
-                history.push(ChatMessage {
-                    role: agent_llm_core::Role::Assistant,
-                    content: if final_text.is_empty() {
-                        None
-                    } else {
-                        Some(final_text.clone())
-                    },
-                    tool_calls: None,
-                    tool_call_id: None,
-                    is_error: None,
-                    notice: None,
-                    ts: Some(agent_llm_core::types::now_ms()),
-                    images: Vec::new(),
-                    reasoning: Some(reasoning),
-                    duration_ms: reasoning_ms,
-                    provider_state: round_provider_state.take(),
-                });
-                self.set_state(io, AgentState::Finished).await;
-                let _ = io.ui_tx.send(UiEvent::AssistantMessage(final_text.clone()));
-                for effect in after_final {
-                    land_effect(effect, history, io);
-                }
-                // The outcome carries the answer the user just read — the
-                // accumulated `text` only ever fed the empty-round fallback
-                // above, so a caller must not read it as the reply.
-                return Ok(TurnOutcome {
-                    text: final_text,
-                    usage,
-                    tool_calls_run,
-                    steers: self.steers_this_turn.clone(),
-                    denials: self.denials_this_turn.clone(),
-                });
+                return self
+                    .finish_turn(
+                        io,
+                        history,
+                        ChatMessage::assistant(final_text)
+                            .with_reasoning(Some(reasoning))
+                            .with_provider_state(round_provider_state.take())
+                            .with_duration_ms(reasoning_ms),
+                        before_final,
+                        after_final,
+                        usage,
+                        tool_calls_run,
+                    )
+                    .await;
             }
 
             history.push(ChatMessage {
@@ -1310,14 +1286,7 @@ impl Engine {
                     calls
                         .iter()
                         .cloned()
-                        .map(|mut call| {
-                            if call.name == crate::code_mode::CONTROL_TOOL_NAME
-                                && crate::schema::parse_arguments(&call.arguments).is_err()
-                            {
-                                call.arguments = "{}".into();
-                            }
-                            call
-                        })
+                        .map(crate::code_mode::history_call)
                         .collect(),
                 ),
                 tool_call_id: None,
@@ -1357,6 +1326,7 @@ impl Engine {
             }
 
             let mut code_mode_stop = None;
+            let mut capacity_exhausted = false;
             for (call_idx, call) in calls.iter().enumerate() {
                 if self.strategy == EngineStrategy::CodeMode && call.name == CONTROL_TOOL_NAME {
                     Self::emit_state(
@@ -1368,7 +1338,9 @@ impl Engine {
                     let remaining = self
                         .max_code_mode_tool_calls
                         .map_or(usize::MAX, |limit| limit.saturating_sub(tool_calls_run));
-                    let rejection = if let Some(reason) = &code_mode_stop {
+                    let rejection = if self.policy.terminal_report(&self.agent_mode()).is_some() {
+                        Some("turn already settled".into())
+                    } else if let Some(reason) = &code_mode_stop {
                         Some(format!(
                             "program skipped after prior control stop: {reason:?}"
                         ))
@@ -1388,6 +1360,13 @@ impl Engine {
                     }
                     tool_calls_run = tool_calls_run.saturating_add(outcome.attempted_calls);
                     let stop = outcome.stop_reason.clone();
+                    if matches!(
+                        stop,
+                        Some(invocation::InvocationStopReason::SessionCapacity)
+                    ) {
+                        capacity_exhausted = true;
+                        code_mode_stop = Some("session capacity exhausted".to_string());
+                    }
                     history.push(if outcome.is_error {
                         ChatMessage::tool_result_err(call.id.clone(), outcome.model_result)
                     } else {
@@ -1451,6 +1430,42 @@ impl Engine {
                 }
             }
 
+            if capacity_exhausted {
+                let reason =
+                    "执行审计容量已满。请新建会话继续，已保存的执行记录将保留。".to_string();
+                self.set_state(io, AgentState::Failed(reason.clone())).await;
+                let _ = io.ui_tx.send(UiEvent::Error(reason.clone()));
+                history.push(ChatMessage::notice_error(reason.clone()));
+                return Err(reason);
+            }
+            if let Some(report) = self.policy.terminal_report(&self.agent_mode()) {
+                let view = EngineTurnView {
+                    mode: self.agent_mode.clone(),
+                    tool_calls_run,
+                    notice_turn,
+                };
+                match self.policy.on_quiet_round(&view).await {
+                    crate::turn_policy::Verdict::Finish {
+                        before_final,
+                        after_final,
+                    } => {
+                        return self
+                            .finish_turn(
+                                io,
+                                history,
+                                ChatMessage::assistant(report),
+                                before_final,
+                                after_final,
+                                usage,
+                                tool_calls_run,
+                            )
+                            .await;
+                    }
+                    crate::turn_policy::Verdict::Nudge { hidden } => {
+                        history.push(ChatMessage::user_hidden(hidden))
+                    }
+                }
+            }
             // If we have reached or exceeded the tool limit, force the next round to be a synthesis round without tools
             if (tool_rounds >= max_tool_rounds
                 || (self.strategy == EngineStrategy::CodeMode
@@ -1477,6 +1492,41 @@ impl Engine {
 
             self.set_state(io, AgentState::Reasoning).await;
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_turn(
+        &mut self,
+        io: &EngineIo,
+        history: &mut Vec<ChatMessage>,
+        mut reply: ChatMessage,
+        before_final: Vec<crate::turn_policy::Effect>,
+        after_final: Vec<crate::turn_policy::Effect>,
+        usage: Option<(u32, u32, u32)>,
+        tool_calls_run: usize,
+    ) -> Result<TurnOutcome, String> {
+        for effect in before_final {
+            land_effect(effect, history, io);
+        }
+        let mut final_text = reply.content.take().unwrap_or_default();
+        self.hooks.run_on_response(&mut final_text).await;
+        reply.content = (!final_text.is_empty()).then(|| final_text.clone());
+        history.push(reply);
+        self.set_state(io, AgentState::Finished).await;
+        let _ = io.ui_tx.send(UiEvent::AssistantMessage(final_text.clone()));
+        for effect in after_final {
+            land_effect(effect, history, io);
+        }
+        // The outcome carries the answer the user just read — the
+        // accumulated `text` only ever fed the empty-round fallback
+        // above, so a caller must not read it as the reply.
+        Ok(TurnOutcome {
+            text: final_text,
+            usage,
+            tool_calls_run,
+            steers: self.steers_this_turn.clone(),
+            denials: self.denials_this_turn.clone(),
+        })
     }
 
     async fn execute_code_mode_control(
