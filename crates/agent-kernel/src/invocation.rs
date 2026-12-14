@@ -117,6 +117,8 @@ pub enum InvocationStopReason {
     InvocationDeadline,
     /// The host cannot admit more work in this session. Retrying is futile.
     SessionCapacity,
+    /// A host effect is visible but its durable outcome needs reconciliation.
+    PublicationRecovery,
     Cancelled,
 }
 

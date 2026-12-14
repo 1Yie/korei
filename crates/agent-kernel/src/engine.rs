@@ -1263,10 +1263,14 @@ impl Engine {
                     .finish_turn(
                         io,
                         history,
-                        ChatMessage::assistant(final_text)
-                            .with_reasoning(Some(reasoning))
-                            .with_provider_state(round_provider_state.take())
-                            .with_duration_ms(reasoning_ms),
+                        ChatMessage::assistant(
+                            self.policy
+                                .terminal_report(&self.agent_mode())
+                                .unwrap_or(final_text),
+                        )
+                        .with_reasoning(Some(reasoning))
+                        .with_provider_state(round_provider_state.take())
+                        .with_duration_ms(reasoning_ms),
                         before_final,
                         after_final,
                         usage,
@@ -1326,7 +1330,7 @@ impl Engine {
             }
 
             let mut code_mode_stop = None;
-            let mut capacity_exhausted = false;
+            let mut host_stop = None;
             for (call_idx, call) in calls.iter().enumerate() {
                 if self.strategy == EngineStrategy::CodeMode && call.name == CONTROL_TOOL_NAME {
                     Self::emit_state(
@@ -1362,10 +1366,22 @@ impl Engine {
                     let stop = outcome.stop_reason.clone();
                     if matches!(
                         stop,
-                        Some(invocation::InvocationStopReason::SessionCapacity)
+                        Some(
+                            invocation::InvocationStopReason::SessionCapacity
+                                | invocation::InvocationStopReason::PublicationRecovery
+                        )
                     ) {
-                        capacity_exhausted = true;
-                        code_mode_stop = Some("session capacity exhausted".to_string());
+                        host_stop = Some(
+                            if matches!(
+                                stop,
+                                Some(invocation::InvocationStopReason::PublicationRecovery)
+                            ) {
+                                "工作区已有变更，发布记录需要核对。请检查已生效的文件，避免重复执行。"
+                            } else {
+                                "执行审计容量已满。请新建会话继续，已保存的执行记录将保留。"
+                            },
+                        );
+                        code_mode_stop = Some("host halted execution".to_string());
                     }
                     history.push(if outcome.is_error {
                         ChatMessage::tool_result_err(call.id.clone(), outcome.model_result)
@@ -1430,9 +1446,8 @@ impl Engine {
                 }
             }
 
-            if capacity_exhausted {
-                let reason =
-                    "执行审计容量已满。请新建会话继续，已保存的执行记录将保留。".to_string();
+            if let Some(reason) = host_stop {
+                let reason = reason.to_string();
                 self.set_state(io, AgentState::Failed(reason.clone())).await;
                 let _ = io.ui_tx.send(UiEvent::Error(reason.clone()));
                 history.push(ChatMessage::notice_error(reason.clone()));
@@ -1453,7 +1468,11 @@ impl Engine {
                             .finish_turn(
                                 io,
                                 history,
-                                ChatMessage::assistant(report),
+                                ChatMessage::assistant(
+                                    self.policy
+                                        .terminal_report(&self.agent_mode())
+                                        .unwrap_or(report),
+                                ),
                                 before_final,
                                 after_final,
                                 usage,
