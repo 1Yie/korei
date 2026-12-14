@@ -9,11 +9,14 @@ use crate::{
     invocation::{InvocationStopReason, InvocationTurn},
 };
 
+pub const SCRIPT_TOOL_NAME: &str = "codemode";
 pub const CONTROL_TOOL_NAME: &str = "code_mode";
 /// Keep a valid protocol envelope for replay. Only the live request and the
 /// host's execution artifacts should carry executable source or input data.
 pub fn history_call(mut call: ToolCall) -> ToolCall {
-    if call.name == CONTROL_TOOL_NAME {
+    if call.name == SCRIPT_TOOL_NAME {
+        call.arguments = r#"{"code":"/* archived program */"}"#.into();
+    } else if call.name == CONTROL_TOOL_NAME {
         call.arguments = r#"{"code":"/* archived program */","params":null}"#.into();
     }
     call
@@ -33,6 +36,7 @@ pub enum EngineStrategy {
 #[serde(deny_unknown_fields)]
 pub struct CodeModeRequest {
     pub code: String,
+    #[serde(default)]
     pub params: Value,
     pub limits: Option<Map<String, Value>>,
     /// What this program is about to do. Empty when the model omitted it.
@@ -44,12 +48,44 @@ pub struct CodeModeRequest {
 }
 
 impl CodeModeRequest {
+    pub fn parse_script(arguments: &str) -> Result<Self, String> {
+        let value = crate::schema::parse_arguments(arguments).map_err(String::from)?;
+        crate::schema::validate(&script_schema()["function"]["parameters"], &value)
+            .map_err(String::from)?;
+        serde_json::from_value(value).map_err(|error| error.to_string())
+    }
+
     pub fn parse(arguments: &str) -> Result<Self, String> {
         let value = crate::schema::parse_arguments(arguments).map_err(String::from)?;
         crate::schema::validate(&control_schema()["function"]["parameters"], &value)
             .map_err(String::from)?;
         serde_json::from_value(value).map_err(|error| error.to_string())
     }
+}
+
+pub fn script_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": SCRIPT_TOOL_NAME,
+            "description": "Run JavaScript to combine tool calls, parallelize independent reads, or filter large results. Direct tools remain available. Use await tools.<name>({ ... }) with the same arguments and permissions. Calls affect the real workspace even if the script fails. Await all work. Only text(value), image(toolImage), console and return values reach you. Use ALL_TOOLS, await api(name), await searchTools(query), await describeTool(name) for discovery. store(key, value) and load(key) share small JSON values across successful scripts in this session. exit() ends early. No Node APIs, filesystem or network globals.",
+            "parameters": {
+                "type": "object",
+                "properties": {"code": {"type":"string","minLength":1,"description":"JavaScript async function body, without fences."}},
+                "required": ["code"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+pub(crate) fn script_preview(call: &ToolCall) -> String {
+    if call.name != SCRIPT_TOOL_NAME {
+        return String::new();
+    }
+    CodeModeRequest::parse_script(&call.arguments)
+        .map(|r| r.code)
+        .unwrap_or_default()
 }
 
 pub fn control_schema() -> Value {
@@ -93,6 +129,8 @@ pub struct CodeModeContext<'turn> {
     /// usize::MAX means no configured parent call cap. Every program still
     /// requires independent finite host runtime and dispatch limits.
     pub remaining_tool_calls: usize,
+    /// Images explicitly selected from nested tool results by the host.
+    pub images: &'turn mut Vec<agent_llm_core::types::ImageRef>,
 }
 
 /// Only this explicit model projection reaches outer history and tool events.

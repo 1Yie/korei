@@ -804,3 +804,31 @@ async fn session_capacity_stops_retry_and_pairs_pending_calls() {
     );
     assert_eq!(h.provider.calls.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn script_and_direct_calls_share_a_turn_and_archive_only_the_projection() {
+    let mut h = Harness::new(
+        FakeHost::default(),
+        vec![vec![
+            call(0, "codemode", r#"{"code":"return 'private source'"}"#),
+            call(1, "probe", "{}"),
+            call(2, "codemode", r#"{"code":"return 1","params":null}"#),
+        ]],
+    );
+    h.engine.set_strategy(EngineStrategy::ReAct);
+    h.engine.enable_script_tool(true);
+    h.run().await.unwrap();
+    let names = h.provider.tool_names.lock().unwrap()[0].clone();
+    assert!(names.iter().any(|name| name == "probe"));
+    assert_eq!(names.iter().filter(|name| *name == "codemode").count(), 1);
+    assert_eq!(h.capabilities.load(Ordering::Relaxed), 1);
+    assert_eq!(h.host.requests.lock().unwrap().len(), 1);
+    let events = h.events();
+    assert_outer(&events, &["outer_0", "outer_1", "outer_2"]);
+    assert!(events.iter().any(|e| matches!(e,UiEvent::ToolCallStarted { args_preview, .. } if args_preview=="return 'private source'")));
+    assert!(!h
+        .history
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .any(|c| c.arguments.contains("private source")));
+}

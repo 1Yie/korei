@@ -23,7 +23,7 @@ use tracing::instrument;
 
 use crate::code_mode::{
     CodeModeContext, CodeModeHandler, CodeModeOutcome, CodeModeRequest, EngineStrategy,
-    CONTROL_TOOL_NAME,
+    CONTROL_TOOL_NAME, SCRIPT_TOOL_NAME,
 };
 use crate::compaction::{self, CompactionSuppressor};
 use crate::permissions::PermissionGate;
@@ -218,6 +218,7 @@ pub struct ModeEntry {
 
 pub struct Engine {
     strategy: EngineStrategy,
+    script_enabled: bool,
     code_mode_handler: Option<Arc<dyn CodeModeHandler>>,
     max_code_mode_tool_calls: Option<usize>,
     sampler: Sampler,
@@ -306,6 +307,7 @@ impl Engine {
     ) -> Self {
         Self {
             strategy: EngineStrategy::ReAct,
+            script_enabled: false,
             code_mode_handler: None,
             max_code_mode_tool_calls: None,
             sampler: Sampler::new(provider),
@@ -374,6 +376,16 @@ impl Engine {
 
     pub fn strategy(&self) -> EngineStrategy {
         self.strategy
+    }
+
+    pub fn enable_script_tool(&mut self, enabled: bool) {
+        self.script_enabled = enabled;
+    }
+
+    pub fn script_tool_enabled(&self) -> bool {
+        self.script_enabled
+            && self.strategy == EngineStrategy::ReAct
+            && self.code_mode_handler.is_some()
     }
 
     pub fn set_code_mode_handler(&mut self, handler: Arc<dyn CodeModeHandler>) {
@@ -479,16 +491,18 @@ impl Engine {
         if self.strategy == EngineStrategy::CodeMode {
             return serde_json::json!([crate::code_mode::control_schema()]);
         }
-        if !self.plugins_allowed() {
-            return builtin;
-        }
-        let Some(mgr) = self.plugins() else {
-            return builtin;
-        };
         let serde_json::Value::Array(mut tools) = builtin else {
             return builtin;
         };
-        tools.extend(mgr.exported_tools());
+        if self.plugins_allowed() {
+            if let Some(mgr) = self.plugins() {
+                tools.extend(mgr.exported_tools());
+            }
+        }
+        if self.script_tool_enabled() {
+            tools.retain(|t| t["function"]["name"] != SCRIPT_TOOL_NAME);
+            tools.push(crate::code_mode::script_schema());
+        }
         serde_json::Value::Array(tools)
     }
 
@@ -1309,7 +1323,8 @@ impl Engine {
             // at a time, so without this the stream stands still until each
             // call's turn comes.
             for call in calls.iter() {
-                let code_mode_call = call.name == crate::code_mode::CONTROL_TOOL_NAME;
+                let code_mode_call =
+                    matches!(call.name.as_str(), CONTROL_TOOL_NAME | SCRIPT_TOOL_NAME);
                 let args: serde_json::Value = if code_mode_call {
                     serde_json::Value::Null
                 } else {
@@ -1319,7 +1334,7 @@ impl Engine {
                 let _ = io.ui_tx.send(UiEvent::ToolCallQueued {
                     name: call.name.clone(),
                     args_preview: if code_mode_call {
-                        String::new()
+                        crate::code_mode::script_preview(call)
                     } else {
                         args_preview_of(&args)
                     },
@@ -1332,7 +1347,9 @@ impl Engine {
             let mut code_mode_stop = None;
             let mut host_stop = None;
             for (call_idx, call) in calls.iter().enumerate() {
-                if self.strategy == EngineStrategy::CodeMode && call.name == CONTROL_TOOL_NAME {
+                if (self.strategy == EngineStrategy::CodeMode && call.name == CONTROL_TOOL_NAME)
+                    || (self.script_tool_enabled() && call.name == SCRIPT_TOOL_NAME)
+                {
                     Self::emit_state(
                         io,
                         AgentState::ExecutingTool {
@@ -1355,7 +1372,8 @@ impl Engine {
                     } else {
                         None
                     };
-                    let outcome = self
+                    let started = std::time::Instant::now();
+                    let (outcome, images) = self
                         .execute_code_mode_control(io, &invocation_turn, call, remaining, rejection)
                         .await;
                     if outcome.attempted_calls > remaining {
@@ -1383,11 +1401,18 @@ impl Engine {
                         );
                         code_mode_stop = Some("host halted execution".to_string());
                     }
-                    history.push(if outcome.is_error {
+                    let message = if outcome.is_error {
                         ChatMessage::tool_result_err(call.id.clone(), outcome.model_result)
                     } else {
                         ChatMessage::tool_result(call.id.clone(), outcome.model_result)
-                    });
+                    };
+                    let message = if images.is_empty() || !self.supports_images() {
+                        message
+                    } else {
+                        message.tool_result_with_images(images)
+                    };
+                    history
+                        .push(message.with_duration_ms(Some(started.elapsed().as_millis() as i64)));
                     if matches!(stop, Some(invocation::InvocationStopReason::Cancelled))
                         || io.cancel.load(std::sync::atomic::Ordering::Relaxed)
                     {
@@ -1555,10 +1580,11 @@ impl Engine {
         call: &agent_llm_core::types::ToolCall,
         remaining_tool_calls: usize,
         rejection: Option<String>,
-    ) -> CodeModeOutcome {
+    ) -> (CodeModeOutcome, Vec<agent_llm_core::types::ImageRef>) {
+        let mut images = Vec::new();
         let _ = io.ui_tx.send(UiEvent::ToolCallStarted {
             name: call.name.clone(),
-            args_preview: String::new(),
+            args_preview: crate::code_mode::script_preview(call),
             call_id: call.id.clone(),
             parent: None,
             child_id: None,
@@ -1573,7 +1599,12 @@ impl Engine {
         let mut outcome = if let Some(reason) = rejection {
             CodeModeOutcome::rejected(reason)
         } else {
-            match CodeModeRequest::parse(&call.arguments) {
+            let parse = if call.name == SCRIPT_TOOL_NAME {
+                CodeModeRequest::parse_script
+            } else {
+                CodeModeRequest::parse
+            };
+            match parse(&call.arguments) {
                 Err(error) => CodeModeOutcome::rejected(error),
                 Ok(request) => match &self.code_mode_handler {
                     None => CodeModeOutcome::rejected("Code Mode host handler is unavailable"),
@@ -1595,6 +1626,7 @@ impl Engine {
                                         .and_then(|scope| scope.deadline),
                                     request_id: next_request_id(),
                                     remaining_tool_calls,
+                                    images: &mut images,
                                 },
                             )
                             .await
@@ -1628,7 +1660,7 @@ impl Engine {
             child_id: None,
         });
         terminal.finished = true;
-        outcome
+        (outcome, images)
     }
 
     /// Abandon the turn because the user cancelled.
