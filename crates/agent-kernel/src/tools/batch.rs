@@ -375,7 +375,29 @@ pub fn spec_with(profile: BatchProfile) -> ToolSpec {
         name: "batch_execute",
         schema: serde_json::json!({
             "description": profile.description.unwrap_or(GENERIC_DESCRIPTION),
-            "parameters": {"anyOf": [{"type": "array"}, object_schema]}
+            "parameters": {"anyOf": [{"type": "array"}, object_schema]},
+            // Function declarations require an object root. Teach the model
+            // one envelope while keeping the permissive gateway schema above.
+            "request_parameters": {
+                "type": "object",
+                "properties": {
+                    "calls": {
+                        "type": "array",
+                        "maxItems": MAX_BATCH_CALLS,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tool": {"type": "string", "description": "Name of an available observation tool."},
+                                "args": {"type": "object", "description": "Arguments as for a direct call to this tool.", "additionalProperties": true}
+                            },
+                            "required": ["tool", "args"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["calls"],
+                "additionalProperties": false
+            }
         }),
         readonly: true, // orchestrator — only ever runs auto-allowed Observation specs
         class: ToolClass::Orchestration,
@@ -743,6 +765,28 @@ mod tests {
             parse_items(serde_json::json!({"nope": 1}), &BatchProfile::default()).unwrap_err()
         );
         assert!(e.contains("missing field `calls`"), "{e}");
+    }
+
+    #[test]
+    fn advertises_one_object_shape_without_narrowing_gateway_validation() {
+        use serde_json::json;
+        let mut registry = crate::tools::ToolRegistry::new();
+        registry.register(spec());
+        let schema = registry.request_schema();
+        let params = &schema[0]["function"]["parameters"];
+        assert_eq!(params["type"], "object");
+        assert!(params.get("anyOf").is_none());
+        let wire = crate::schema::validator(params).unwrap();
+        let spec = registry.spec("batch_execute").unwrap();
+        let local = crate::schema::validator(&spec.schema["parameters"]).unwrap();
+        let call = json!({"tool":"probe","args":{"path":"src/lib.rs"}});
+        let canonical = json!({"calls":[call]});
+        assert!(wire.validate(&canonical).is_ok());
+        assert!(local.validate(&canonical).is_ok());
+        for legacy in [json!([call]), json!({"items":[call]}), call] {
+            assert!(wire.validate(&legacy).is_err());
+            assert!(local.validate(&legacy).is_ok());
+        }
     }
 
     #[test]

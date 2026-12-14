@@ -179,7 +179,10 @@ impl ToolRegistry {
                     "function": {
                         "name": s.name,
                         "description": s.schema["description"].clone(),
-                        "parameters": s.schema["parameters"].clone(),
+                        // Some parsers accept legacy shapes beyond the canonical
+                        // object an LLM can declare as function parameters.
+                        "parameters": s.schema.get("request_parameters")
+                            .unwrap_or(&s.schema["parameters"]),
                     }
                 })
             })
