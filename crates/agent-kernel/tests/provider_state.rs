@@ -71,7 +71,7 @@ async fn a_retry_drops_the_dead_attempts_provider_state() {
         "fixture-model",
         0.0,
     );
-    let (ui_tx, _ui_rx) = agent_kernel::channels::UiSink::channel();
+    let (ui_tx, mut ui_rx) = agent_kernel::channels::UiSink::channel();
     let mut io = EngineIo {
         ui_tx,
         steer_rx: tokio::sync::mpsc::channel(4).1,
@@ -87,6 +87,19 @@ async fn a_retry_drops_the_dead_attempts_provider_state() {
     .unwrap()
     .unwrap();
     assert_eq!(outcome.text, "answer");
+    let attempts: Vec<_> = std::iter::from_fn(|| ui_rx.try_recv())
+        .filter_map(|e| match e {
+            agent_ipc::UiEvent::StreamAttempt {
+                id,
+                replaces,
+                child_id: None,
+            } => Some((id, replaces)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].1, None);
+    assert_eq!(attempts[1].1, Some(attempts[0].0));
     let answer = history
         .iter()
         .rev()

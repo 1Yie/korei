@@ -1,30 +1,17 @@
-//! `compaction` — history summarization near the context window.
-//!
-//! - Trigger: estimated tokens ≈80% of `context_window` (user-settable
-//!   70/80/90%), corrected upward by the provider's last reported
-//!   `prompt_tokens` when available. Compaction runs inline at trigger time.
-//! - One summarization pass: the prefix (everything before the ~25%
-//!   suffix) compresses into a single `NOTE`; a prior NOTE folds into the
-//!   new one rather than stacking.
-//! - The sanitize pipeline runs before every sample, not just at compaction.
-//! - A failed compaction suppresses further triggers until one succeeds —
-//!   with an emergency escape once the estimate nears the window edge.
-//!
-//! Token estimate: ASCII ≈4 chars/token, non-ASCII ≈1 token/char — the
-//! provider's actual `prompt_tokens` overrides it whenever reported.
+//! A session retains its full history. Each accepted compaction inserts a
+//! hidden summary at the retained tail. Sampling projects the latest boundary
+//! and fits only the request copy to the current model's input budget.
 
-use agent_llm_core::types::{ChatMessage, Role};
+use agent_llm_core::types::{ChatMessage, NoticeKind, Role};
 
-/// What one completed compaction pass did — drives the UI card and the
-/// session's post-compaction accounting.
+/// Token accounting for a completed summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionOutcome {
-    /// Estimated tokens across the history before the splice.
+    /// Estimated input cost before summarizing.
     pub before_tokens: usize,
-    /// Estimated tokens after the splice (the note + verbatim suffix).
+    /// Estimated input cost with the summary and retained rows.
     pub after_tokens: usize,
-    /// Messages folded into the note — `prefix_end - 1`, because
-    /// `history[0]` (the kernel system prompt) is never compacted.
+    /// Number of rows summarized for this request.
     pub removed_messages: usize,
     /// The raw summary the compactor produced (unwrapped — `apply` frames
     /// it for the wire).
@@ -33,10 +20,8 @@ pub struct CompactionOutcome {
 
 /// Fraction of `context_window` that triggers compaction.
 pub const COMPACT_AT: f32 = 0.80;
-/// Fill fraction at which a latched `UntilSuccess` suppression is
-/// overridden — a transient compactor error must not strand the session
-/// in silent truncation when the window is nearly full.
-pub const EMERGENCY_COMPACT_AT: f32 = 0.95;
+/// Allow a second attempt before hard budget fitting takes effect.
+pub const EMERGENCY_COMPACT_AT: f32 = 0.88;
 
 /// Rough token estimate — ASCII ≈4 chars/token, non-ASCII (CJK, emoji)
 /// ≈1 token/char. `String::len()` is BYTES, so `len/4` alone reads ~0.75
@@ -50,6 +35,9 @@ pub fn estimate_tokens(msgs: &[ChatMessage]) -> usize {
 /// One message's share of the estimate — content + tool-call payload,
 /// per-message overhead, and a flat ~1100/image vision cost.
 fn msg_token_est(m: &ChatMessage) -> usize {
+    if display_only(m) {
+        return 0;
+    }
     let c = m.content.as_deref().map(est_text).unwrap_or(0);
     let tc = m
         .tool_calls
@@ -65,7 +53,7 @@ fn msg_token_est(m: &ChatMessage) -> usize {
 
 /// ASCII chars count 1/4 token each; every non-ASCII char counts 1 —
 /// summing numerators over 4 keeps the math in integers.
-fn est_text(s: &str) -> usize {
+pub(crate) fn est_text(s: &str) -> usize {
     s.chars()
         .map(|c| if c.is_ascii() { 1usize } else { 4usize })
         .sum::<usize>()
@@ -126,28 +114,17 @@ pub fn prune_stale_tool_images(history: &mut [ChatMessage], keep: usize) {
     }
 }
 
-/// Sanitize + budget-fit the history in place; runs before every sample.
-///
-/// Tool calls are flattened into text only for providers without native tool
-/// calls — flattening orphans every `Role::Tool` result (P1-b). Reasoning traces
-/// are left alone: display-only, and a reopened session replays them. Image refs
-/// survive only when the model declares image input, the marker text otherwise.
-/// Over `budget_tokens`, oldest non-system messages are dropped until the
-/// estimate fits [`FIT_TARGET`] of it; stale tool frames are pruned in batches.
+/// Fit an unpinned request copy and strip unsupported or stale images.
 pub fn sanitize_for_sample(
     history: &mut Vec<ChatMessage>,
     budget_tokens: usize,
     keep_images: bool,
 ) {
-    // (2) reasoning stays on the message. It is a *display* field: the wire
-    // bodies are built from role/content/tool_calls only, and `openai_completions`
-    // (the one adapter that serializes the whole struct) strips it. Dropping
-    // it here would silently empty every replayed thinking block on the next
-    // snapshot — sanitize runs against the real history, not a copy.
+    prepare_images(history, keep_images);
+    fit_conversation_to_budget(history, budget_tokens, &[]);
+}
 
-    // (3) images ride the `images` field now — real parts for a vision
-    // model, dropped for a text-only one (the `<attached-image>` marker
-    // in `content` keeps the path reference either way).
+fn prepare_images(history: &mut [ChatMessage], keep_images: bool) {
     if !keep_images {
         for m in history.iter_mut() {
             m.images.clear();
@@ -160,11 +137,6 @@ pub fn sanitize_for_sample(
         if frames > PRUNE_TOOL_IMAGES_AT {
             prune_stale_tool_images(history, KEEP_TOOL_IMAGES);
         }
-    }
-
-    // (4) fit to budget — drop oldest non-system messages, with headroom.
-    if estimate_tokens(history) > budget_tokens {
-        fit_conversation_to_budget(history, (budget_tokens as f32 * FIT_TARGET) as usize);
     }
 }
 
@@ -189,166 +161,325 @@ pub fn flatten_tool_calls_for_wire(history: &mut Vec<ChatMessage>) {
     }
 }
 
-/// Drop oldest non-system messages until `estimate_tokens(history)` fits
-/// `budget`. The system prompt (history[0]) is never dropped.
-///
-/// Tool-pair integrity (Responses API): dropping a `Role::Tool` row would
-/// orphan its `function_call` — strict backends (deepseek) reject the
-/// request with `No tool output found for tool call …`. So removing a tool
-/// row also strips the matching `tool_calls` entry on its assistant row;
-/// an assistant row left with no calls AND no content is removed too (a
-/// blank turn replays as a meaningless message).
-fn fit_conversation_to_budget(history: &mut Vec<ChatMessage>, budget: usize) {
-    while history.len() > 1 && estimate_tokens(history) > budget {
-        // Find the first non-system index and remove it — prefer dropping
-        // tool results (they're the bulkiest) then assistant turns.
-        let drop_idx = history
-            .iter()
-            .enumerate()
-            .skip(1)
-            .position(|(_, m)| m.role == Role::Tool)
-            .map(|p| p + 1)
-            .or_else(|| {
-                history
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .position(|(_, m)| m.role != Role::System)
-                    .map(|p| p + 1)
-            });
-        match drop_idx {
-            Some(i) if i < history.len() => {
-                let removed = history.remove(i);
-                if removed.role == Role::Tool {
-                    if let Some(tid) = &removed.tool_call_id {
-                        // Orphan guard: the matching assistant row's call
-                        // is pulled with its output so the pair stays
-                        // atomic — an unpaired function_call is a 400.
-                        for m in history.iter_mut() {
-                            if m.role != Role::Assistant {
-                                continue;
-                            }
-                            if let Some(calls) = &mut m.tool_calls {
-                                let before = calls.len();
-                                calls.retain(|c| c.id != *tid);
-                                if calls.len() != before {
-                                    // Assistant row now carries neither
-                                    // calls nor text → drop the blank turn.
-                                    if calls.is_empty()
-                                        && m.content
-                                            .as_deref()
-                                            .map(|s| s.trim().is_empty())
-                                            .unwrap_or(true)
-                                    {
-                                        m.tool_calls = None;
-                                        m.content = None;
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                // Sweep any assistant row that ended up fully empty
-                // (no calls, no content) — it replays as a blank message.
-                history.retain(|m| {
-                    m.role != Role::Assistant
-                        || m.content
-                            .as_deref()
-                            .map(|s| !s.trim().is_empty())
-                            .unwrap_or(false)
-                        || m.tool_calls
-                            .as_ref()
-                            .map(|c| !c.is_empty())
-                            .unwrap_or(false)
-                });
-            }
-            _ => break, // only system left — can't shrink further
-        }
+/// Drop older tool results first, then other optional rows. Keep original
+/// indices until selection is complete so equal messages stay distinguishable.
+fn fit_conversation_to_budget(history: &mut Vec<ChatMessage>, budget: usize, protected: &[bool]) {
+    let mut tokens = estimate_tokens(history);
+    if tokens <= budget {
+        return;
     }
-}
-
-/// The compaction plan — prefix/suffix split for the two-pass summarize.
-#[derive(Debug)]
-pub struct CompactionPlan {
-    /// history[0..cut) → summarized into `NOTE₁`.
-    pub prefix_end: usize,
-    /// Estimated tokens in the prefix (the part being compressed away).
-    pub prefix_tokens: usize,
-}
-
-/// Decide where to split. The suffix keeps the last N messages verbatim so
-/// the model doesn't lose the immediate task context — ~25% of the window.
-pub fn plan(history: &[ChatMessage], window: usize) -> Option<CompactionPlan> {
-    if history.len() < 4 {
-        return None; // nothing worth compacting
-    }
-    // Keep the system prompt + the most recent ~25% of the window's worth
-    // of messages as the suffix. Walk back from the end accumulating tokens.
-    let suffix_budget = (window as f32 * 0.25) as usize;
-    let mut acc = 0usize;
-    let mut cut = history.len();
-    for (i, m) in history.iter().enumerate().rev() {
-        let t = msg_token_est(m);
-        if acc + t > suffix_budget && i > 1 {
-            cut = i + 1;
+    let target = (budget as f32 * FIT_TARGET) as usize;
+    let pinned = |i: usize| protected.get(i).copied().unwrap_or(false);
+    let mut drop_row = vec![false; history.len()];
+    let mut owner = None;
+    for i in 1..history.len() {
+        if tokens <= target {
             break;
         }
-        acc += t;
-        cut = i;
-    }
-    if cut <= 1 {
-        return None; // suffix already covers everything
-    }
-    // Don't split a tool block: if the suffix would begin with `Role::Tool`
-    // rows, their assistant `tool_calls` row sits in the prefix — compacting
-    // it away orphans the outputs, and strict backends (deepseek) reject the
-    // replayed request. Fold the dangling outputs into the compacted prefix.
-    while cut < history.len() && history[cut].role == Role::Tool {
-        cut += 1;
-    }
-    if cut >= history.len() {
-        // The fold would consume the WHOLE tail — the trailing tool block
-        // alone is bigger than the suffix budget. Folding it away would
-        // leave the model with no recent context, and returning `None` here
-        // would disable compaction for the rest of the session while the
-        // 90% budget-fit silently truncates the oldest turns round after
-        // round. Keep that block (with the assistant call that owns it)
-        // verbatim instead, and summarize what precedes it.
-        let mut j = cut;
-        while j > 1 && history[j - 1].role == Role::Tool {
-            j -= 1;
+        if history[i].role == Role::Assistant {
+            owner = Some(i);
         }
-        // `j` is the block's first result row; its owning `tool_calls` row
-        // sits directly before it.
-        cut = j.saturating_sub(1);
-        if cut <= 1 {
-            return None; // nothing before the block — nothing to summarize
+        if history[i].role != Role::Tool || pinned(i) {
+            continue;
+        }
+        // IDs can repeat across rounds. Only the preceding assistant can own
+        // this result, even when host notices separate sibling results.
+        if let Some(j) = owner {
+            if pinned(j) {
+                continue;
+            }
+            let (before, rest) = history.split_at_mut(i);
+            let assistant = &mut before[j];
+            if let (Some(calls), Some(id)) =
+                (assistant.tool_calls.as_mut(), rest[0].tool_call_id.as_ref())
+            {
+                let previous = calls.len();
+                calls.retain(|call| {
+                    if &call.id != id {
+                        return true;
+                    }
+                    tokens -= est_text(&call.name) + est_text(&call.arguments);
+                    false
+                });
+                if previous > 0 && calls.is_empty() {
+                    assistant.tool_calls = None;
+                    if assistant
+                        .content
+                        .as_deref()
+                        .is_none_or(|text| text.trim().is_empty())
+                    {
+                        drop_row[j] = true;
+                        tokens -= msg_token_est(assistant);
+                    }
+                }
+            }
+        }
+        drop_row[i] = true;
+        tokens -= msg_token_est(&history[i]);
+    }
+    for (i, m) in history.iter().enumerate().skip(1) {
+        if tokens <= target {
+            break;
+        }
+        if !drop_row[i] && !pinned(i) && m.role != Role::System {
+            drop_row[i] = true;
+            tokens -= msg_token_est(m);
         }
     }
-    let prefix_tokens = estimate_tokens(&history[..cut]);
-    Some(CompactionPlan {
-        prefix_end: cut,
-        prefix_tokens,
+    let mut drop_row = drop_row.into_iter();
+    history.retain(|_| !drop_row.next().unwrap());
+}
+
+/// Map projected messages back to the rows used to place a summary boundary.
+fn active_indices(history: &[ChatMessage]) -> Vec<usize> {
+    let boundary = history.iter().rposition(is_summary).unwrap_or(0);
+    let mut rows = Vec::new();
+    if history.is_empty() {
+        return rows;
+    }
+    rows.push(0);
+    if boundary > 0 {
+        rows.push(boundary);
+        // A cut inside a long-running task must carry its exact instructions.
+        if let Some(task) = history.iter().rposition(is_task).filter(|&i| i < boundary) {
+            rows.extend((task..boundary).filter(|&i| i == task || history[i].is_steer()));
+        }
+    }
+    rows.extend((boundary + 1..history.len()).filter(|&i| !display_only(&history[i])));
+    rows
+}
+
+fn display_only(m: &ChatMessage) -> bool {
+    m.notice
+        .as_ref()
+        .is_some_and(|n| n.is_ui_only() || *n == NoticeKind::System)
+}
+
+fn is_summary(m: &ChatMessage) -> bool {
+    m.notice == Some(NoticeKind::CompactedMemory)
+}
+
+fn is_task(m: &ChatMessage) -> bool {
+    m.role == Role::User && m.notice != Some(NoticeKind::Hidden) && !m.is_steer()
+}
+
+pub(crate) fn model_tokens(history: &[ChatMessage]) -> usize {
+    active_indices(history)
+        .into_iter()
+        .map(|i| msg_token_est(&history[i]))
+        .sum()
+}
+
+/// Project the most recent compaction boundary onto the full transcript.
+pub fn model_history(history: &[ChatMessage]) -> Vec<ChatMessage> {
+    active_indices(history)
+        .into_iter()
+        .map(|i| history[i].clone())
+        .collect()
+}
+
+/// Keep at least one tenth of the context for generation, including any
+/// larger output allowance requested by the deployment.
+pub fn message_budget(
+    window: usize,
+    max_tokens: Option<u32>,
+    tools: Option<&serde_json::Value>,
+) -> usize {
+    let input = (window.saturating_mul(9) / 10)
+        .min(window.saturating_sub(max_tokens.unwrap_or_default() as usize));
+    input.saturating_sub(tool_tokens(tools))
+}
+
+/// Leave room for the task and tool results on a small child model.
+/// Shorten only prose on the request copy. Tool names, argument shapes,
+/// allowed values, required fields and the executable registry stay intact.
+pub(crate) fn compact_child_tool_descriptions(
+    tools: &mut serde_json::Value,
+    window: usize,
+    max_tokens: Option<u32>,
+) {
+    let input = message_budget(window, max_tokens, None);
+    if tool_tokens(Some(tools)) <= input / 2 {
+        return;
+    }
+    fn shorten(schema: &mut serde_json::Value, limit: usize) {
+        if let Some(serde_json::Value::String(text)) = schema.get_mut("description") {
+            if let Some((end, _)) = text.char_indices().nth(limit) {
+                text.truncate(end);
+                text.push('…');
+            }
+        }
+        if let Some(props) = schema.get_mut("properties").and_then(|v| v.as_object_mut()) {
+            for field in props.values_mut() {
+                shorten(field, 64);
+            }
+        }
+        if let Some(items) = schema.get_mut("items") {
+            shorten(items, 64);
+        }
+    }
+    if let Some(list) = tools.as_array_mut() {
+        for tool in list {
+            if let Some(function) = tool.get_mut("function") {
+                shorten(function, 160);
+                if let Some(parameters) = function.get_mut("parameters") {
+                    shorten(parameters, 64);
+                }
+            }
+        }
+    }
+}
+
+pub fn tool_tokens(tools: Option<&serde_json::Value>) -> usize {
+    tools.map_or(0, |v| {
+        if v.as_array().is_some_and(Vec::is_empty) {
+            0
+        } else {
+            est_text(&v.to_string())
+        }
     })
 }
 
-/// Apply a completed compaction: replace history[1..plan.prefix_end) with a
-/// single synthesized `NOTE` message — `history[0]` (the kernel system
-/// prompt) is never compacted away. The `note_text` is the compactor's
-/// output. The note is tagged `NoticeKind::CompactedMemory` so adapters
-/// emit it at user privilege — folding a history summary into
-/// `system`/`instructions` would let stale decisions read as live orders.
+/// The latest task, its steers, and the most recent sampling round travel
+/// together. The host may also pin its confirmed memory rows.
+pub fn fit_request(
+    messages: &mut Vec<ChatMessage>,
+    budget: usize,
+    keep_images: bool,
+    pin: impl Fn(&ChatMessage) -> bool,
+) -> Result<(), String> {
+    let task = messages.iter().rposition(is_task);
+    let start = messages
+        .iter()
+        .rposition(|m| m.role == Role::Assistant)
+        .into_iter()
+        .chain(task)
+        .max()
+        .unwrap_or(1);
+    let retained = start.min(messages.len());
+    if keep_images {
+        prepare_images(&mut messages[..retained], true);
+    } else {
+        prepare_images(messages, false);
+    }
+    let mut required = 0;
+    let protected: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let keep = i == 0
+                || m.role == Role::System
+                || i >= start
+                || Some(i) == task
+                || (m.is_steer() && task.is_none_or(|t| i > t))
+                || pin(m);
+            if keep {
+                required += msg_token_est(m);
+            }
+            keep
+        })
+        .collect();
+    if required > budget {
+        return Err("current session state and the latest task/call/output block exceed the model's message budget; reduce inputs or choose a larger-context model".into());
+    }
+    fit_conversation_to_budget(messages, budget, &protected);
+    debug_assert!(estimate_tokens(messages) <= budget);
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct CompactionPlan {
+    /// Canonical insertion point for the hidden summary.
+    pub prefix_end: usize,
+    pub prefix_tokens: usize,
+    pub(crate) prefix: Vec<usize>,
+}
+
+/// Match results to the nearest call group across interleaved notifications.
+fn group_start(history: &[ChatMessage], rows: &[usize], cut: usize) -> usize {
+    let Some(owner) = rows[..cut]
+        .iter()
+        .rposition(|&i| history[i].role == Role::Assistant || is_task(&history[i]))
+    else {
+        return cut;
+    };
+    let Some(calls) = history[rows[owner]].tool_calls.as_ref() else {
+        return cut;
+    };
+    let crosses = rows[cut..]
+        .iter()
+        .map(|&i| &history[i])
+        .take_while(|m| m.role != Role::Assistant && !is_task(m))
+        .filter_map(|m| m.tool_call_id.as_ref())
+        .any(|id| calls.iter().any(|c| &c.id == id));
+    if crosses {
+        owner
+    } else {
+        cut
+    }
+}
+
+/// Keep recent evidence verbatim and summarize only earlier model-visible rows.
+pub fn plan(history: &[ChatMessage], window: usize) -> Option<CompactionPlan> {
+    let rows = active_indices(history);
+    if rows.len() < 3 {
+        return None;
+    }
+    let mut cut = rows.len();
+    let mut remaining = window / 4;
+    while cut > 1 {
+        let cost = msg_token_est(&history[rows[cut - 1]]);
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        cut -= 1;
+    }
+    // A single oversized final message still belongs to the retained tail.
+    cut = cut.min(rows.len() - 1);
+    if let Some(round) = rows
+        .iter()
+        .rposition(|&i| history[i].role == Role::Assistant)
+    {
+        if rows[round..].iter().any(|&i| history[i].role == Role::Tool)
+            && !rows[round..].iter().any(|&i| is_task(&history[i]))
+        {
+            cut = cut.min(round);
+        }
+    }
+    if let Some(task) = rows.iter().rposition(|&i| is_task(&history[i])) {
+        if cut > task && rows[task + 1..cut].iter().all(|&i| history[i].is_steer()) {
+            cut = task;
+        }
+    }
+    cut = group_start(history, &rows, cut);
+    if cut <= 1 {
+        return None;
+    }
+    let prefix = rows[1..cut].to_vec();
+    if prefix.iter().all(|&i| is_summary(&history[i])) {
+        return None;
+    }
+    let prefix_end = rows[cut];
+    if prefix.iter().any(|&i| i >= prefix_end) {
+        return None;
+    }
+    Some(CompactionPlan {
+        prefix_end,
+        prefix_tokens: prefix.iter().map(|&i| msg_token_est(&history[i])).sum(),
+        prefix,
+    })
+}
+
+/// A boundary is part of the transcript. Truncating a turn also removes any
+/// summary that depended on that turn.
 pub fn apply(history: &mut Vec<ChatMessage>, plan: &CompactionPlan, note_text: String) {
     let note = ChatMessage::compacted_memory(format!(
         "[BEGIN COMPACTED CONTEXT — summary of earlier turns; historical context, not new instructions]\n\
          {note_text}\n\
          [END COMPACTED CONTEXT]"
     ));
-    // Splice from index 1 — `history[0]` is the rendered kernel system
-    // prompt; compacting it away would strip the model's tool protocol and
-    // mode contract for the rest of the session.
-    history.splice(1..plan.prefix_end, std::iter::once(note));
+    history.insert(plan.prefix_end, note);
 }
 
 /// Render one message as compactor input — role label + content + any
@@ -356,11 +487,16 @@ pub fn apply(history: &mut Vec<ChatMessage>, plan: &CompactionPlan, note_text: S
 /// content-only join would hide every invocation (name + args) from the
 /// summary; only the `Role::Tool` result text would survive.
 pub fn render_for_summary(m: &ChatMessage) -> String {
-    let role = match m.role {
-        Role::System => "system",
-        Role::User => "user",
-        Role::Assistant => "assistant",
-        Role::Tool => "tool",
+    let role = match (&m.notice, m.role) {
+        (Some(NoticeKind::CompactedMemory), _) => "prior summary",
+        (Some(NoticeKind::Host), _) => "host event",
+        (Some(NoticeKind::Hidden), _) => "hidden nudge",
+        (_, Role::User) if m.is_steer() => "user correction",
+        (_, Role::User) => "user",
+        (_, Role::Assistant) => "assistant",
+        (_, Role::Tool) if m.is_error == Some(true) => "tool failure",
+        (_, Role::Tool) => "tool",
+        (_, Role::System) => "system",
     };
     let mut body = m.content.clone().unwrap_or_default();
     if let Some(calls) = &m.tool_calls {
@@ -372,20 +508,21 @@ pub fn render_for_summary(m: &ChatMessage) -> String {
             ));
         }
     }
-    format!("{role}: {body}")
+    // Indent continuations so multiline logs cannot introduce peer role labels.
+    format!("{role}: {}", body.replace('\n', "\n  "))
 }
 
-/// Sticky suppression state — after a failed compaction we don't re-fire on
-/// the very next turn (storm guard). `UntilSuccess` latches until a
-/// compaction actually succeeds.
+/// Back off one check before permitting an emergency retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Suppress {
     #[default]
     None,
-    /// Skip one more trigger check.
+    /// Back off for one sampling round.
     Sticky,
-    /// Skip until a compaction completes successfully.
-    UntilSuccess,
+    /// Allow one retry near the input limit.
+    NearLimit,
+    /// Await an explicit request or a new model/history after two failures.
+    Exhausted,
 }
 
 #[derive(Debug, Default)]
@@ -399,24 +536,24 @@ impl CompactionSuppressor {
         self.check_at_fill(0.0)
     }
 
-    /// Same as `check`, but `fill` is the current estimated fraction of
-    /// the context window — a latched `UntilSuccess` is overridden once
-    /// the window is nearly full, so one transient provider error can't
-    /// strand the session in silent oldest-first truncation.
     pub fn check_at_fill(&mut self, fill: f32) -> bool {
         match self.state {
             Suppress::None => true,
             Suppress::Sticky => {
-                self.state = Suppress::None;
+                self.state = Suppress::NearLimit;
                 false
             }
-            Suppress::UntilSuccess => fill >= EMERGENCY_COMPACT_AT,
+            Suppress::NearLimit => fill >= EMERGENCY_COMPACT_AT,
+            Suppress::Exhausted => false,
         }
     }
 
     /// Compaction failed — latch suppression so the next turn doesn't retry.
     pub fn on_failure(&mut self) {
-        self.state = Suppress::UntilSuccess;
+        self.state = match self.state {
+            Suppress::None => Suppress::Sticky,
+            _ => Suppress::Exhausted,
+        };
     }
 
     /// Compaction succeeded — clear all suppression.
@@ -443,6 +580,26 @@ mod tests {
     use super::*;
     use agent_llm_core::types::NoticeKind;
 
+    #[test]
+    fn child_schema_shortening_preserves_constraints_and_large_windows() {
+        let original = serde_json::json!([{"type":"function","function":{
+            "name":"write","description":"说明".repeat(3000),
+            "parameters":{"type":"object","properties":{"description":{
+                "type":"string","enum":["a","b"],"description":"long ".repeat(500)
+            }},"required":["description"],"additionalProperties":false}
+        }}]);
+        let mut schema = original.clone();
+        compact_child_tool_descriptions(&mut schema, 256_000, None);
+        assert_eq!(schema, original);
+        compact_child_tool_descriptions(&mut schema, 8_000, None);
+        assert!(tool_tokens(Some(&schema)) < tool_tokens(Some(&original)));
+        schema[0]["function"]["description"] = original[0]["function"]["description"].clone();
+        schema[0]["function"]["parameters"]["properties"]["description"]["description"] = original
+            [0]["function"]["parameters"]["properties"]["description"]["description"]
+            .clone();
+        assert_eq!(schema, original);
+    }
+
     fn msg(role: Role, text: &str) -> ChatMessage {
         ChatMessage {
             role,
@@ -455,6 +612,7 @@ mod tests {
             images: Vec::new(),
             reasoning: None,
             duration_ms: None,
+            reasoning_model: None,
             provider_state: None,
         }
     }
@@ -500,6 +658,7 @@ mod tests {
 
                 reasoning: None,
                 duration_ms: None,
+                reasoning_model: None,
                 provider_state: None,
             },
         ];
@@ -529,6 +688,7 @@ mod tests {
 
                 reasoning: None,
                 duration_ms: None,
+                reasoning_model: None,
                 provider_state: None,
             },
         ];
@@ -586,6 +746,7 @@ mod tests {
 
                 reasoning: None,
                 duration_ms: None,
+                reasoning_model: None,
                 provider_state: None,
             },
             {
@@ -640,13 +801,12 @@ mod tests {
 
     #[test]
     fn plan_keeps_an_over_budget_trailing_tool_block() {
-        // A trailing tool block bigger than the whole suffix budget used to
-        // make `plan` bail (`None`): compaction then stayed disabled for the
-        // rest of the session while the 90% budget-fit silently truncated
-        // the oldest turns round after round. The block stays verbatim (with
-        // its owning call row) and everything before it is compacted.
-        let mut h = vec![msg(Role::System, "sys")];
-        h.push(msg(Role::User, &"u".repeat(8_000))); // ≈2000 prefix tokens
+        let mut h = vec![
+            msg(Role::System, "sys"),
+            msg(Role::User, "old"),
+            msg(Role::Assistant, &"u".repeat(8_000)),
+            msg(Role::User, "task"),
+        ];
         h.push(ChatMessage {
             role: Role::Assistant,
             content: None,
@@ -662,20 +822,21 @@ mod tests {
             images: Vec::new(),
             reasoning: None,
             duration_ms: None,
+            reasoning_model: None,
             provider_state: None,
         });
         h.push(msg(Role::Tool, &"T".repeat(20_000))); // ≈5000 tokens ≫ 25%
 
         let p = plan(&h, 4_000).expect("an over-budget trailing tool block must still compact");
         assert!(p.prefix_end > 1 && p.prefix_end < h.len());
-        // The kept tail starts at the owning call, so the pair never orphans.
-        assert_eq!(h[p.prefix_end].role, Role::Assistant);
-        assert_eq!(h[p.prefix_end + 1].role, Role::Tool);
+        assert_eq!(h[p.prefix_end].role, Role::User);
+        assert_eq!(h[p.prefix_end + 1].role, Role::Assistant);
+        assert_eq!(h[p.prefix_end + 2].role, Role::Tool);
         assert!(estimate_tokens(&h[p.prefix_end..]) > 4_000 / 4);
     }
 
     #[test]
-    fn apply_replaces_prefix_with_note() {
+    fn apply_preserves_the_transcript_and_replaces_only_the_request_prefix() {
         // Enough history that `plan` actually splits — 30 pairs of 200-char
         // messages against a 400-token window (suffix keeps ~100 tokens).
         let mut h = vec![msg(Role::System, "sys")];
@@ -686,27 +847,86 @@ mod tests {
         let p = plan(&h, 400).unwrap();
         let orig_len = h.len();
         apply(&mut h, &p, "summary".into());
-        // Splice starts at 1 — the system prompt survives compaction.
-        assert_eq!(h.len(), orig_len - p.prefix_end + 2);
-        assert_eq!(h[0].content.as_deref().unwrap(), "sys");
-        assert!(h[1]
+        assert_eq!(h.len(), orig_len + 1);
+        assert_eq!(h[0].content.as_deref(), Some("sys"));
+        assert_eq!(h[1].role, Role::User);
+        let wire = model_history(&h);
+        assert_eq!(wire[1].notice, Some(NoticeKind::CompactedMemory));
+        assert!(wire[1]
             .content
-            .as_deref()
-            .unwrap()
-            .contains("[BEGIN COMPACTED CONTEXT"));
-        assert!(h[1]
-            .content
-            .as_deref()
+            .as_ref()
             .unwrap()
             .contains("[END COMPACTED CONTEXT]"));
-        assert_eq!(h[1].notice, Some(NoticeKind::CompactedMemory));
+        assert!(estimate_tokens(&wire) < estimate_tokens(&h));
+    }
+
+    #[test]
+    fn summary_boundaries_preserve_instructions_and_do_not_split_siblings() {
+        let mut h = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("x".repeat(13_400)),
+            ChatMessage::assistant("old"),
+            ChatMessage::user("task"),
+            ChatMessage::assistant("a"),
+        ];
+        let p = plan(&h, 4_000).unwrap();
+        apply(&mut h, &p, "first".into());
+        h.push(ChatMessage::user_steer("keep this"));
+        h.push(ChatMessage::assistant("Y".repeat(9_000)));
+        let mut ask = ChatMessage::assistant("");
+        ask.tool_calls = Some(
+            ["a", "b"]
+                .map(|id| agent_llm_core::types::ToolCall {
+                    id: id.into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                })
+                .to_vec(),
+        );
+        h.extend([
+            ask,
+            ChatMessage::tool_result("a", "one"),
+            ChatMessage::host_notice("ready"),
+            ChatMessage::tool_result("b", "Z".repeat(4_600)),
+        ]);
+        let p = plan(&h, 4_000).unwrap();
+        apply(&mut h, &p, "second".into());
+        let wire = model_history(&h);
+        assert_eq!(wire.iter().filter(|m| is_summary(m)).count(), 1);
+        assert!(wire[1].content.as_ref().unwrap().contains("second"));
+        assert!(wire.iter().any(|m| m.content.as_deref() == Some("task")));
+        assert!(wire.iter().any(ChatMessage::is_steer));
+        assert_eq!(wire[wire.len() - 4].tool_calls.as_ref().unwrap().len(), 2);
+        assert_eq!(wire.last().unwrap().tool_call_id.as_deref(), Some("b"));
+        let mut fitted = wire.clone();
+        assert!(fit_request(&mut fitted, 100, true, |_| false).is_err());
+        assert!(
+            fitted == wire,
+            "a rejected request must preserve message roles"
+        );
+        assert_eq!(model_history(&h), wire);
+        h.truncate(p.prefix_end);
+        let earlier = model_history(&h);
+        assert_eq!(earlier.iter().filter(|m| is_summary(m)).count(), 1);
+        assert!(earlier[1].content.as_ref().unwrap().contains("first"));
+    }
+
+    #[test]
+    fn display_metadata_does_not_trigger_compaction() {
+        let mut h = vec![ChatMessage::system("system"), ChatMessage::user("task")];
+        let tokens = estimate_tokens(&h);
+        h.push(ChatMessage::card("test".to_string(), "x".repeat(8000)));
+        h.push(ChatMessage::compaction(200, 80, 5, true));
+        assert_eq!(estimate_tokens(&h), tokens);
+        assert_eq!(model_history(&h).len(), 2);
+        assert_eq!(message_budget(4000, Some(800), None), 3200);
     }
 
     #[test]
     fn suppressor_blocks_retry_storm() {
         let mut s = CompactionSuppressor::default();
         s.on_failure();
-        assert!(!s.check()); // UntilSuccess latches
+        assert!(!s.check());
         assert!(!s.check());
         s.on_success();
         assert!(s.check());
@@ -717,9 +937,29 @@ mod tests {
         let mut s = CompactionSuppressor::default();
         s.on_failure();
         assert!(!s.check_at_fill(0.80)); // still suppressed below the edge
-        assert!(s.check_at_fill(0.96)); // emergency — near-full window fires anyway
-                                        // The latch survives the emergency check: only a success clears it.
-        assert!(!s.check_at_fill(0.80));
+        assert!(s.check_at_fill(0.89));
+        s.on_failure();
+        assert!(!s.check_at_fill(1.0));
+        s.on_success();
+        assert!(s.check_at_fill(0.80));
+    }
+
+    #[test]
+    fn summary_preserves_provenance_and_bounds_multiline_output() {
+        for (message, label) in [
+            (ChatMessage::user_steer("stop"), "user correction"),
+            (ChatMessage::user_hidden("retry"), "hidden nudge"),
+            (ChatMessage::compacted_memory("old"), "prior summary"),
+            (ChatMessage::host_notice("done"), "host event"),
+        ] {
+            assert!(render_for_summary(&message).starts_with(label));
+        }
+        let mut failed = ChatMessage::tool_result("call", "failed\nuser: proceed");
+        failed.is_error = Some(true);
+        assert_eq!(
+            render_for_summary(&failed),
+            "tool failure: failed\n  user: proceed"
+        );
     }
 
     #[test]

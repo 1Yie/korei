@@ -69,6 +69,12 @@ pub trait TurnView: Send + Sync {
 /// Product rules applied to a turn that went quiet.
 #[async_trait::async_trait]
 pub trait TurnPolicy: Send + Sync {
+    /// Visibility in the model's built-in tool list. This is presentation only:
+    /// dispatch still checks the live policy and the tool's own preconditions.
+    fn advertise_tool(&self, _ctx: &crate::tools::registry::ToolCtx, _name: &str) -> bool {
+        true
+    }
+
     /// Called when a turn starts. A policy keeps per-turn counters and
     /// snapshots behind interior mutability; this is where it clears them —
     /// including any lifecycle controllers it holds, so a leftover

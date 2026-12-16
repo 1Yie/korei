@@ -4,7 +4,36 @@ The agent loop dispatches tools and manages context, hooks and subagents.
 Providers, tools and host policy enter through the contracts exported by
 [`src/lib.rs`](src/lib.rs).
 
+## Context compaction
+
+The transcript retains original prompts, answers and tool evidence. A hidden
+`CompactedMemory` row marks the prefix summarized by the last successful pass.
+`model_history` selects the system prompt, that note, current instructions and
+the retained tail. Display metadata has zero request cost. Truncating a turn
+removes any summary that depends on it.
+
+A host that registers `set_host_projection` must record the canonical request
+before applying `model_history` and `fit_request` in its foreground provider.
+The callback supplies the estimated cost of live instructions. Direct engine
+requests use the same fitter. The message budget reserves tool schemas and at
+least 10% of the context for output. A larger configured output cap takes
+precedence. Required instructions and the latest tool round must fit together.
+
+A summary must be nonempty, stay under its output budget and reduce the projected
+input. One missed check separates an initial failure from an emergency retry at
+88% fill or the input limit. A second failure leaves automatic compaction paused
+until a successful manual pass, a model change or a history reset.
+
 ## Execution strategies
+
+Hosts can enable the optional `codemode` tool alongside ordinary ReAct tools
+with `enable_script_tool` and a handler. Use `with_script_parent` to attach
+nested events to the provider call ID. Discovery and invocation use the active
+registry, plugin settings and role. `describe` returns the public parameters
+used for model requests. `describe_for_dispatch` keeps execution validation,
+including separate validation for each `batch_execute` item. Each successful
+operation reports to the round router once. Concurrent questions wait for
+the shared answer slot before starting their individual timeouts.
 
 `Engine` defaults to `EngineStrategy::ReAct`. A host selects
 `EngineStrategy::CodeMode` with `set_strategy` and installs one
