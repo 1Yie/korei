@@ -49,18 +49,44 @@ pub fn spec() -> ToolSpec {
     }
 }
 
+/// Hosts using workspace-wide links omit the session lifetime option.
+pub fn workspace_spec() -> ToolSpec {
+    #[derive(schemars::JsonSchema)]
+    #[allow(dead_code)]
+    struct WorkspaceLink {
+        path: String,
+        access: Option<String>,
+    }
+    let mut tool = spec();
+    tool.schema = schema_for::<WorkspaceLink>(
+        "Link an external directory for every session of this workspace after approval. Use an absolute path and access read or readwrite (default readwrite)."
+    );
+    tool.review = Some(std::sync::Arc::new(|args, _| {
+        review_scope(args, "本工作区")
+    }));
+    tool.exec = std::sync::Arc::new(|args, ctx| execute(args, ctx, true).boxed());
+    tool
+}
+
 fn review(args: &Args, _: &std::sync::Arc<ToolCtx>) -> Review {
+    let persistent = args.get("persist").and_then(|v| v.as_bool()) == Some(true);
+    review_scope(
+        args,
+        if persistent {
+            "本工作区"
+        } else {
+            "本会话"
+        },
+    )
+}
+
+fn review_scope(args: &Args, scope: &str) -> Review {
     let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("?");
     let access = args
         .get("access")
         .and_then(|v| v.as_str())
         .filter(|a| *a == "read")
         .unwrap_or("readwrite");
-    let scope = if args.get("persist").and_then(|v| v.as_bool()) == Some(true) {
-        "本工作区"
-    } else {
-        "本会话"
-    };
     Review {
         // Always asks: widening what a session may touch is never implied by
         // the permission mode.
@@ -71,6 +97,17 @@ fn review(args: &Args, _: &std::sync::Arc<ToolCtx>) -> Review {
 }
 
 async fn exec(args: Args, ctx: std::sync::Arc<ToolCtx>) -> Result<ToolResult, ToolError> {
+    execute(args, ctx, false).await
+}
+
+async fn execute(
+    args: Args,
+    ctx: std::sync::Arc<ToolCtx>,
+    workspace_only: bool,
+) -> Result<ToolResult, ToolError> {
+    if workspace_only && args.get("persist").is_some_and(|v| v != true) {
+        return Err(ToolError::Args("Session-only links are unavailable".into()));
+    }
     let parsed: LinkArgs = serde_json::from_value(args)
         .map_err(|e| ToolError::Args(format!("link_workspace: {e}")))?;
     let path = parsed.path.trim();
@@ -83,7 +120,7 @@ async fn exec(args: Args, ctx: std::sync::Arc<ToolCtx>) -> Result<ToolResult, To
         // never widen access.
         Some(_) => "read",
     };
-    let (action, scope) = if parsed.persist == Some(true) {
+    let (action, scope) = if workspace_only || parsed.persist == Some(true) {
         ("link:workspace", "本工作区")
     } else {
         ("link:session", "本会话")

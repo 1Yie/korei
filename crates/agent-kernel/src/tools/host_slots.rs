@@ -28,6 +28,7 @@ pub type ScopeGrant = dyn for<'a> Fn(&'a str, &'a str, &'a str) -> futures::futu
     + Sync;
 
 pub struct ScopeGrantSlot(pub Arc<ScopeGrant>);
+struct WorkspaceGrantsOnly;
 
 use super::registry::{ToolCtx, ToolError};
 
@@ -73,8 +74,14 @@ pub struct AskChannel {
     /// The session's UI event channel — `None` where nobody can answer
     /// (delegated subagents, tests).
     pub ui_tx: Option<crate::channels::UiSink>,
-    pending: std::sync::Mutex<Option<(u64, tokio::sync::oneshot::Sender<String>)>>,
-    next_id: std::sync::atomic::AtomicU64,
+    serial: tokio::sync::Mutex<()>,
+    pending: std::sync::Mutex<
+        Option<(
+            u64,
+            tokio::sync::oneshot::Sender<String>,
+            agent_ipc::UiEvent,
+        )>,
+    >,
     /// How long a question may stay unanswered — zero means no deadline.
     timeout: std::sync::Mutex<std::time::Duration>,
     /// Normalized texts that already timed out: the same question is handed
@@ -86,8 +93,8 @@ impl AskChannel {
     pub fn new(ui_tx: Option<crate::channels::UiSink>) -> Self {
         Self {
             ui_tx,
+            serial: tokio::sync::Mutex::new(()),
             pending: std::sync::Mutex::new(None),
-            next_id: std::sync::atomic::AtomicU64::new(1),
             timeout: std::sync::Mutex::new(DEFAULT_ASK_TIMEOUT),
             timed_out: std::sync::Mutex::new(Vec::new()),
         }
@@ -127,6 +134,25 @@ impl AskChannel {
                 "ask_question unavailable — no UI channel in this context".into(),
             ));
         };
+        let cancelled = || {
+            cancel
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+        };
+        let lock = self.serial.lock();
+        tokio::pin!(lock);
+        let _serial = loop {
+            if cancelled() {
+                return Err(ToolError::Failed("cancelled".into()));
+            }
+            tokio::select! {
+                guard = &mut lock => break guard,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)), if cancel.is_some() => {}
+            }
+        };
+        if cancelled() {
+            return Err(ToolError::Failed("cancelled".into()));
+        }
         let timeout = *self.timeout.lock().unwrap_or_else(|e| e.into_inner());
         let normalized = question
             .split_whitespace()
@@ -147,20 +173,23 @@ impl AskChannel {
                 repeated: true,
             });
         }
-        let id = self
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = crate::engine::next_request_id();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, tx));
-        if ui_tx
-            .send(agent_ipc::events::UiEvent::QuestionAsked {
-                request_id: id,
-                question,
-                options,
-            })
-            .is_err()
-        {
-            *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // The gateway may drop this future. Clear the card before releasing the serial lock.
+        struct Parked<'a>(&'a AskChannel);
+        impl Drop for Parked<'_> {
+            fn drop(&mut self) {
+                self.0.clear();
+            }
+        }
+        let _parked = Parked(self);
+        let event = agent_ipc::UiEvent::QuestionAsked {
+            request_id: id,
+            question,
+            options,
+        };
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, tx, event.clone()));
+        if ui_tx.send(event).is_err() {
             return Err(ToolError::Failed(
                 "ask_question failed — UI event channel is closed".into(),
             ));
@@ -175,8 +204,7 @@ impl AskChannel {
                     ));
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
-                    if cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-                        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    if cancelled() {
                         return Err(ToolError::Failed("cancelled".into()));
                     }
                     let Some(deadline) = deadline else { continue };
@@ -189,7 +217,7 @@ impl AskChannel {
                     let answered_first = {
                         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
                         match pending.as_ref() {
-                            Some((parked, _)) if *parked == id => {
+                            Some((parked, _, _)) if *parked == id => {
                                 *pending = None;
                                 false
                             }
@@ -219,22 +247,23 @@ impl AskChannel {
         }
     }
 
+    pub fn pending_question(&self) -> Option<agent_ipc::UiEvent> {
+        self.pending
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|(_, _, event)| event.clone())
+    }
+
     /// `AnswerQuestion` writes here — resolves the parked oneshot when the
     /// id matches (a stale answer for a cleared question is ignored).
     pub fn answer(&self, request_id: u64, answer: String) -> bool {
-        match self
+        let entry = self
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            Some((id, tx)) if id == request_id => tx.send(answer).is_ok(),
-            Some(p) => {
-                *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
-                false
-            }
-            None => false,
-        }
+            .take_if(|(id, _, _)| *id == request_id);
+        entry.is_some_and(|(_, tx, _)| tx.send(answer).is_ok())
     }
 
     /// Cancel path — dropping the oneshot wakes `ask()` with an error.
@@ -255,7 +284,10 @@ pub struct UiSlot(pub crate::channels::UiSink);
 
 /// Subagent spawner — `delegate` runs a fresh-context child engine. Absent
 /// where delegation is unavailable (tests, child contexts).
-pub struct SubagentSlot(pub crate::tools::delegate::SubagentSpawner);
+pub struct SubagentSlot(
+    pub crate::tools::delegate::SubagentSpawner,
+    pub(crate) crate::tools::delegate::ChildOwner,
+);
 
 /// The owning session's id and per-workspace store. Tools that keep
 /// per-session scratch state (`todo`) write next to the session's history
@@ -287,6 +319,16 @@ impl ToolCtx {
     /// choice, so the ids it passes back are the ones the host put on the card.
     pub fn install_scope_grant(&mut self, grant: Arc<ScopeGrant>) {
         self.ext.insert(Arc::new(ScopeGrantSlot(grant)));
+    }
+
+    /// Restrict approval choices for hosts with workspace-wide directory grants.
+    pub fn install_workspace_grant(&mut self, grant: Arc<ScopeGrant>) {
+        self.install_scope_grant(grant);
+        self.ext.insert(Arc::new(WorkspaceGrantsOnly));
+    }
+
+    pub(crate) fn workspace_grants_only(&self) -> bool {
+        self.ext.get::<WorkspaceGrantsOnly>().is_some()
     }
 
     /// Can the host grant more? Absent → a refusal stays a refusal and no
@@ -327,12 +369,16 @@ impl ToolCtx {
 
     /// Install the spawner that backs `delegate`.
     pub fn install_subagent(&mut self, spawner: crate::tools::delegate::SubagentSpawner) {
-        self.ext.insert(Arc::new(SubagentSlot(spawner)));
+        self.ext
+            .insert(Arc::new(SubagentSlot(spawner, Default::default())));
     }
 
-    /// Attach the owning session's id. The kernel only needs the number — it
-    /// scopes a delegated child's steering to its owner; where a session's
-    /// state is persisted is the host's business (see `TodoStorage`).
+    /// Scoped copies share their parent actor's control identity.
+    pub fn child_owner(&self) -> Option<crate::tools::delegate::ChildOwner> {
+        self.subagent().map(|slot| slot.1)
+    }
+
+    /// Attach the workspace-local id used for persistence.
     pub fn with_session(mut self, id: i64) -> Self {
         self.ext.insert(Arc::new(SessionSlot(id)));
         self

@@ -178,7 +178,8 @@ async fn answering_an_unknown_child_errors() {
     .await
     .expect_err("an unknown child cannot be answered");
     assert!(
-        err.to_string().contains("no running subagent with id 987654"),
+        err.to_string()
+            .contains("no running subagent with id 987654"),
         "{err}"
     );
 }
@@ -200,7 +201,7 @@ async fn a_question_in_a_batch_returns_without_waiting_on_siblings() {
     let mut ctx = ToolCtx::new();
     ctx.install_subagent(spawner(provider.clone()));
     agent_kernel::tools::delegate::install_child_notifier(&mut ctx, move |text| {
-        let _ = notice_tx.send(text);
+        notice_tx.send(text).is_ok()
     });
     let ctx = Arc::new(ctx);
 
@@ -236,7 +237,11 @@ async fn a_question_in_a_batch_returns_without_waiting_on_siblings() {
     .await
     .expect("the asker resumes while its sibling is still held")
     .expect("the asker finished cleanly");
-    assert!(resumed.content.contains("asker adopted korei"), "{}", resumed.content);
+    assert!(
+        resumed.content.contains("asker adopted korei"),
+        "{}",
+        resumed.content
+    );
     assert!(notices.try_recv().is_err(), "the sibling is still held");
 
     gate.notify_one();
@@ -263,5 +268,9 @@ async fn reserved_ids_are_never_reissued() {
     )
     .await
     .expect("the child finishes");
-    assert!(child_id_of(&report.content) > 5_000_000, "{}", report.content);
+    assert!(
+        child_id_of(&report.content) > 5_000_000,
+        "{}",
+        report.content
+    );
 }

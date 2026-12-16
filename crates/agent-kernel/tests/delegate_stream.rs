@@ -74,7 +74,7 @@ async fn finished_parallel_children_do_not_leave_the_parent_waiting() {
     let mut ctx = ToolCtx::new().with_session(7);
     ctx.install_subagent(spawner(provider));
     ctx.install_ui(sink);
-    agent_kernel::tools::delegate::install_child_notifier(&mut ctx, |_| {});
+    agent_kernel::tools::delegate::install_child_notifier(&mut ctx, |_| true);
     let ctx = Arc::new(ctx);
 
     let result = tokio::time::timeout(
@@ -93,7 +93,7 @@ async fn finished_parallel_children_do_not_leave_the_parent_waiting() {
         "finished children must not stay in progress: {result}"
     );
     assert!(
-        active_children(7).is_empty(),
+        active_children(ctx.child_owner().unwrap()).is_empty(),
         "finished children must leave the registry"
     );
 

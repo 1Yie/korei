@@ -27,9 +27,93 @@ fn context(
         .with_cancel(Arc::new(std::sync::atomic::AtomicBool::new(false)));
     ctx.install_subagent(SubagentSpawner::new(route, children.clone(), children));
     agent_kernel::tools::delegate::install_child_notifier(&mut ctx, move |text| {
-        sender.try_send(text).unwrap();
+        sender.try_send(text).is_ok()
     });
     (Arc::new(ctx), notices)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_does_not_finish_while_the_parent_notice_is_still_in_flight() {
+    let registry = ToolRegistry::with_builtins();
+    let provider = Arc::new(ScriptedProvider::new());
+    provider.script_text("DELIVER-ONCE");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *provider.gate.lock().unwrap() = Some(gate.clone());
+    let (ctx, _) = context(provider, 91);
+    let mut ctx = Arc::try_unwrap(ctx).ok().unwrap();
+    let (release, incoming) = std::sync::mpsc::channel();
+    let incoming = std::sync::Mutex::new(incoming);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let arrived = entered.clone();
+    let (tx, mut notices) = tokio::sync::mpsc::channel(1);
+    agent_kernel::tools::delegate::install_child_notifier(&mut ctx, move |text| {
+        arrived.notify_one();
+        incoming
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        tx.try_send(text).is_ok()
+    });
+    let ctx = Arc::new(ctx);
+    let started = (registry.spec("delegate").unwrap().exec)(
+        serde_json::json!({"task":"report","background":true}),
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let id = child_id(&started.content);
+    let wait = registry.spec("wait_child").unwrap();
+    let waiting = (wait.exec)(serde_json::json!({"child_id":id}), ctx);
+    tokio::pin!(waiting);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    let premature = futures::poll!(&mut waiting);
+    release.send(()).unwrap();
+    assert!(
+        premature.is_pending(),
+        "wait completed before notice: {premature:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(notices.try_recv().unwrap().contains("DELIVER-ONCE"));
+    assert!(notices.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_rejected_parent_notice_does_not_count_as_delivery() {
+    let registry = ToolRegistry::with_builtins();
+    let provider = Arc::new(ScriptedProvider::new());
+    provider.script_text("undelivered");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *provider.gate.lock().unwrap() = Some(gate.clone());
+    let (ctx, _) = context(provider, 1);
+    let mut ctx = Arc::try_unwrap(ctx).ok().unwrap();
+    agent_kernel::tools::delegate::install_child_notifier(&mut ctx, |_| false);
+    let ctx = Arc::new(ctx);
+    let started = (registry.spec("delegate").unwrap().exec)(
+        serde_json::json!({"task":"report","background":true}),
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let waiting = (registry.spec("wait_child").unwrap().exec)(
+        serde_json::json!({"child_id": child_id(&started.content)}),
+        ctx,
+    );
+    tokio::pin!(waiting);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    gate.notify_one();
+    let err = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(err.to_string().contains("could not deliver"));
 }
 
 fn child_id(text: &str) -> u64 {
@@ -289,8 +373,12 @@ async fn foreign_and_unknown_ids_expose_no_child_update_and_start_no_work() {
     .await
     .unwrap();
     let id = child_id(&started.content);
-    let mut foreign = ToolCtx::new().with_session(16);
+    let mut foreign = ToolCtx::new().with_session(15);
     foreign.install_subagent(ctx.subagent().unwrap().0.clone());
+    let other = foreign.child_owner().unwrap();
+    assert!(agent_kernel::tools::delegate::active_child_infos(other).is_empty());
+    assert!(agent_kernel::tools::delegate::steer_child(other, id, "wrong".into()).is_err());
+    assert_eq!(agent_kernel::tools::delegate::abort_children(other), 0);
     let foreign = Arc::new(foreign);
     let wait = registry.spec("wait_child").unwrap();
     for attempted_id in [id, u64::MAX] {
@@ -334,8 +422,17 @@ async fn stopping_a_parked_child_removes_its_pending_handoff() {
         .await
         .unwrap();
     assert!(notices.try_recv().unwrap().contains("CANCELLED-QUESTION"));
+    let mut foreign = ToolCtx::new().with_session(17);
+    foreign.install_subagent(ctx.subagent().unwrap().0.clone());
+    let err = (registry.spec("answer_child").unwrap().exec)(
+        serde_json::json!({"child_id": id, "answer": "foreign"}),
+        Arc::new(foreign),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("no running subagent"));
     assert_eq!(
-        agent_kernel::tools::delegate::abort_children(17),
+        agent_kernel::tools::delegate::abort_children(ctx.child_owner().unwrap()),
         1,
         "the question belongs to a live child"
     );

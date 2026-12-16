@@ -11,6 +11,7 @@
 pub mod channels;
 pub mod code_mode;
 pub mod compaction;
+pub mod approval;
 pub mod engine;
 pub mod hooks;
 pub mod invocation_scope;

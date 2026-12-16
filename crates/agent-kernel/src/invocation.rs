@@ -222,6 +222,13 @@ enum ResolvedTool {
 }
 
 impl ResolvedTool {
+    fn builtin(&self) -> Option<&ToolSpec> {
+        match self {
+            Self::Builtin(spec) => Some(spec),
+            Self::Plugin { .. } => None,
+        }
+    }
+
     fn readonly(&self) -> bool {
         match self {
             Self::Builtin(spec) => spec.readonly,
@@ -256,6 +263,7 @@ pub struct InvocationGateway<'turn> {
     turn: &'turn InvocationTurn,
     audit: Option<&'turn dyn AuditSink>,
     parent: Option<String>,
+    script: bool,
     deadline: Option<Instant>,
     scope: Option<&'turn InvocationScope>,
     native: Option<(Arc<ToolSpec>, &'static str)>,
@@ -280,6 +288,7 @@ impl Engine {
             turn,
             audit,
             parent: None,
+            script: false,
             deadline: None,
             scope: None,
             native: None,
@@ -339,6 +348,7 @@ impl<'turn> InvocationGateway<'turn> {
             turn: self.turn,
             audit: self.audit,
             parent: self.parent.clone(),
+            script: self.script,
             deadline: self.deadline,
             scope: self.scope,
             native: Some((Arc::new(spec), policy_name)),
@@ -413,6 +423,25 @@ impl<'turn> InvocationGateway<'turn> {
         }
         self
     }
+
+    /// Attach nested events to a provider call ID without interpreting it as a tool name.
+    pub fn with_script_parent(mut self, id: String) -> Self {
+        self.parent = Some(id);
+        self.script = true;
+        self
+    }
+
+    fn is_control(&self) -> bool {
+        !self.script && self.parent.as_deref() == Some(crate::code_mode::CONTROL_TOOL_NAME)
+    }
+
+    fn role_allows(&self, name: &str, spec: Option<&ToolSpec>) -> bool {
+        self.engine
+            .round_router
+            .as_ref()
+            .is_none_or(|r| r.allows(name, spec))
+    }
+
     /// Compact metadata only; schemas are obtained one at a time with `describe`.
     pub fn list(&self) -> Result<Vec<ToolMetadata>, String> {
         if let Some(binding) = self.binding() {
@@ -423,7 +452,7 @@ impl<'turn> InvocationGateway<'turn> {
         let mut names = HashSet::new();
         for spec in registry.specs() {
             let name = spec.name;
-            if self.parent.as_deref() == Some(crate::code_mode::CONTROL_TOOL_NAME)
+            if self.is_control()
                 && registry.native_replacement(name)
                     == Some(crate::tools::registry::NativeReplacement::All)
             {
@@ -431,10 +460,15 @@ impl<'turn> InvocationGateway<'turn> {
                 continue;
             }
             names.insert(name.to_string());
+            if !self.engine.policy.advertise_tool(self.ctx(), name)
+                || !self.role_allows(name, Some(spec))
+            {
+                continue;
+            }
             tools.push(ToolMetadata {
                 name: name.to_string(),
                 description: clipped(
-                    if self.parent.as_deref() == Some(crate::code_mode::CONTROL_TOOL_NAME)
+                    if self.is_control()
                         && registry.native_replacement(name)
                             == Some(crate::tools::registry::NativeReplacement::ExceptPersistent)
                     {
@@ -452,7 +486,9 @@ impl<'turn> InvocationGateway<'turn> {
             if let Some(router) = self.plugins() {
                 for value in router.exported_tools() {
                     let description = plugin_description(value)?;
-                    if names.insert(description.metadata.name.clone()) {
+                    if self.role_allows(&description.metadata.name, None)
+                        && names.insert(description.metadata.name.clone())
+                    {
                         tools.push(description.metadata);
                     }
                 }
@@ -462,12 +498,35 @@ impl<'turn> InvocationGateway<'turn> {
     }
 
     pub fn describe(&self, name: &str) -> Result<ToolDescription, String> {
+        self.describe_tool(name, true)
+    }
+
+    /// Preserve per-item validation when a tool accepts additional invocation envelopes.
+    pub fn describe_for_dispatch(&self, name: &str) -> Result<ToolDescription, String> {
+        self.describe_tool(name, false)
+    }
+
+    fn describe_tool(&self, name: &str, public: bool) -> Result<ToolDescription, String> {
         if let Some(binding) = self.binding() {
             binding.check_open()?;
         }
         let registry = self.engine.active_registry();
         let resolved = self.resolve(&registry, name)?;
-        crate::schema::validator(resolved.schema())?;
+        if public
+            && resolved.builtin().is_some()
+            && !self.engine.policy.advertise_tool(self.ctx(), name)
+        {
+            return Err("tool is not advertised in this session".into());
+        }
+        if !self.role_allows(name, resolved.builtin()) {
+            return Err("tool is outside the active role's permissions".into());
+        }
+        let parameters = match resolved.builtin() {
+            Some(spec) if public => crate::tools::registry::ToolRegistry::request_parameters(spec),
+            _ => resolved.schema(),
+        };
+        crate::schema::validator(parameters)?;
+        let parameters = parameters.clone();
         Ok(match resolved {
             ResolvedTool::Builtin(spec) => ToolDescription {
                 metadata: ToolMetadata {
@@ -479,11 +538,7 @@ impl<'turn> InvocationGateway<'turn> {
                     readonly: spec.readonly,
                     staged: spec.staged,
                 },
-                parameters: spec
-                    .schema
-                    .get("parameters")
-                    .unwrap_or(&spec.schema)
-                    .clone(),
+                parameters,
             },
             ResolvedTool::Plugin { description, .. } => description,
         })
@@ -508,7 +563,7 @@ impl<'turn> InvocationGateway<'turn> {
                 Err("native operation identity cannot be changed by a hook".into())
             };
         }
-        if self.parent.as_deref() == Some(crate::code_mode::CONTROL_TOOL_NAME)
+        if self.is_control()
             && registry.native_replacement(name)
                 == Some(crate::tools::registry::NativeReplacement::All)
         {
@@ -517,7 +572,7 @@ impl<'turn> InvocationGateway<'turn> {
             ));
         }
         if let Some(spec) = registry.spec(name) {
-            if self.parent.as_deref() == Some(crate::code_mode::CONTROL_TOOL_NAME)
+            if self.is_control()
                 && registry.native_replacement(name)
                     == Some(crate::tools::registry::NativeReplacement::ExceptPersistent)
             {
@@ -607,35 +662,32 @@ impl<'turn> InvocationGateway<'turn> {
         diff: &str,
         action: Option<&str>,
     ) -> Decision {
-        let gate = self
-            .engine
-            .permissions
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        let policy_name = self
-            .native
-            .as_ref()
-            .map_or(call.name.as_str(), |(_, name)| *name);
-        let decision = gate.decide(
-            policy_name,
-            resolved.class(),
-            resolved.readonly(),
-            risk,
-            diff,
-        );
-        let decision = match action {
-            Some(action) => gate.escalate(policy_name, action, decision, diff),
-            None => decision,
-        };
-        match decision {
-            Decision::Ask { .. } if !gate.can_ask() => Decision::Deny {
-                reason: format!(
-                    "`{}` requires human approval — unavailable in this context",
-                    call.name
-                ),
-            },
-            decision => decision,
-        }
+        self.engine.with_permissions(|gate| {
+            let policy_name = self
+                .native
+                .as_ref()
+                .map_or(call.name.as_str(), |(_, name)| *name);
+            let decision = gate.decide(
+                policy_name,
+                resolved.class(),
+                resolved.readonly(),
+                risk,
+                diff,
+            );
+            let decision = match action {
+                Some(action) => gate.escalate(policy_name, action, decision, diff),
+                None => decision,
+            };
+            match decision {
+                Decision::Ask { .. } if !gate.can_ask() => Decision::Deny {
+                    reason: format!(
+                        "`{}` requires human approval — unavailable in this context",
+                        call.name
+                    ),
+                },
+                decision => decision,
+            }
+        })
     }
 
     pub fn invoke(&self, request: InvocationRequest) -> BoxFuture<'_, InvocationOutcome> {
@@ -768,16 +820,20 @@ impl<'turn> InvocationGateway<'turn> {
                 outcome.status = InvocationStatus::Cancelled;
                 outcome.audit.stop_reason = Some(InvocationStopReason::Cancelled);
             }
+            let mut completed = None;
             if outcome.content.is_empty() {
                 if let Some(reason) = &request.rejection {
                     outcome.status = InvocationStatus::Denied;
                     outcome.ui_type = Some("rejected".into());
                     outcome.content = clipped(reason, MAX_AUDIT_RESULT_BYTES);
-                } else if let Err(error) = self
-                    .execute(&request.call, request.observation_only, &mut outcome)
-                    .await
-                {
-                    outcome.content = error;
+                } else {
+                    match self
+                        .execute(&request.call, request.observation_only, &mut outcome)
+                        .await
+                    {
+                        Ok(call) => completed = Some(call),
+                        Err(error) => outcome.content = error,
+                    }
                 }
             }
             // Cancellation between calls preserves an already completed result.
@@ -813,6 +869,20 @@ impl<'turn> InvocationGateway<'turn> {
                             None => error,
                         });
                     }
+                }
+            }
+            let batch_item =
+                request.observation_only && self.parent.as_deref() == Some("batch_execute");
+            if outcome.ok()
+                && self.native.is_none()
+                && (self.parent.is_none() || self.script || batch_item)
+            {
+                if let (Some(router), Some(call), Some((class, args))) = (
+                    &self.engine.round_router,
+                    &outcome.audit.authorized_call,
+                    completed,
+                ) {
+                    router.tool_succeeded(self.ctx(), &call.name, class, &args);
                 }
             }
             if self.native.is_none() {
@@ -955,9 +1025,45 @@ impl<'turn> InvocationGateway<'turn> {
                 outcome.audit.metadata.invocation_id.clone(),
             )));
         ctx.ext.insert(Arc::new(NestedDispatcher { sender }));
+        if name == "delegate" {
+            if let Some(routing) = self
+                .engine
+                .round_router
+                .as_ref()
+                .and_then(|r| r.child_routing())
+            {
+                ctx.ext.insert(Arc::new(routing));
+            }
+        }
         let ctx = Arc::new(ctx);
         let future: BoxFuture<'_, Result<ToolResult, ToolError>> = match resolved {
-            ResolvedTool::Builtin(spec) => (spec.exec)(args, ctx),
+            ResolvedTool::Builtin(spec) => async move {
+                let Some(router) = self
+                    .engine
+                    .round_router
+                    .as_ref()
+                    .filter(|_| spec.readonly && !spec.staged)
+                else {
+                    return (spec.exec)(args, ctx).await;
+                };
+                let Some(key) = router.read_key(&ctx, name, &args).await else {
+                    return (spec.exec)(args, ctx).await;
+                };
+                if let Some(value) = router.cached(&key) {
+                    return Ok(ToolResult::text(value));
+                }
+                let result = (spec.exec)(args.clone(), ctx.clone()).await?;
+                if result.images.is_empty()
+                    && result.commit.is_none()
+                    && result.ui_type.is_none()
+                    && !result.fuzzy
+                    && router.read_key(&ctx, name, &args).await.as_ref() == Some(&key)
+                {
+                    router.remember(key, &result.content);
+                }
+                Ok(result)
+            }
+            .boxed(),
             ResolvedTool::Plugin { router, .. } => async move {
                 router
                     .dispatch_tool_call(name, args)
@@ -1035,6 +1141,7 @@ impl<'turn> InvocationGateway<'turn> {
                         let gateway = InvocationGateway {
                             engine: self.engine, io: &io, turn: self.turn, audit: self.audit,
                             parent: Some(parent),
+                            script: false,
                             deadline: Some(self.deadline().map_or(request.deadline, |d| d.min(request.deadline))),
                             scope: self.scope,
                             native: None,
@@ -1186,13 +1293,7 @@ impl<'turn> InvocationGateway<'turn> {
     ) -> Result<(), String> {
         self.check_cancel(outcome)?;
         self.ensure_current(&call.name, resolved)?;
-        if !self
-            .engine
-            .permissions
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .can_ask()
-        {
+        if !self.engine.with_permissions(|gate| gate.can_ask()) {
             outcome.status = InvocationStatus::Denied;
             return Err(
                 "directory access requires human approval — unavailable in this context".into(),
@@ -1261,7 +1362,7 @@ impl<'turn> InvocationGateway<'turn> {
         original: &ToolCall,
         observation_only: bool,
         outcome: &mut InvocationOutcome,
-    ) -> Result<(), String> {
+    ) -> Result<(Option<ToolClass>, Value), String> {
         if let Err(error) = self.check_cancel(outcome) {
             return Err(if outcome.status == InvocationStatus::Cancelled {
                 "cancelled before dispatch".into()
@@ -1291,6 +1392,11 @@ impl<'turn> InvocationGateway<'turn> {
             });
         }
         let initial = self.resolve(&registry, &original.name)?;
+        if !self.role_allows(&original.name, initial.builtin()) {
+            outcome.status = InvocationStatus::Denied;
+            outcome.denied = true;
+            return Err("tool is outside the active role's permissions".into());
+        }
         if observation_only && (initial.class() != Some(ToolClass::Observation) || initial.staged())
         {
             outcome.status = InvocationStatus::Denied;
@@ -1318,7 +1424,7 @@ impl<'turn> InvocationGateway<'turn> {
         let args = crate::schema::parse_arguments(&call.arguments)?;
         let registry = self.engine.active_registry();
         if self.native.is_none()
-            && self.parent.as_deref() == Some(crate::code_mode::CONTROL_TOOL_NAME)
+            && self.is_control()
             && registry.native_replacement(&call.name)
                 == Some(crate::tools::registry::NativeReplacement::ExceptPersistent)
             && args.get("persistent").and_then(Value::as_bool) != Some(true)
@@ -1329,6 +1435,11 @@ impl<'turn> InvocationGateway<'turn> {
             );
         }
         let resolved = self.resolve(&registry, &call.name)?;
+        if !self.role_allows(&call.name, resolved.builtin()) {
+            outcome.status = InvocationStatus::Denied;
+            outcome.denied = true;
+            return Err("rewritten tool is outside the active role's permissions".into());
+        }
         if observation_only
             && (resolved.class() != Some(ToolClass::Observation) || resolved.staged())
         {
@@ -1535,7 +1646,7 @@ impl<'turn> InvocationGateway<'turn> {
         outcome.images = images;
         outcome.content = content;
         outcome.status = InvocationStatus::Succeeded;
-        Ok(())
+        Ok((resolved.class(), args))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1553,7 +1664,6 @@ impl<'turn> InvocationGateway<'turn> {
         // Hold only the interaction phase: one UI decision slot, no execution lock.
         let _approval = self.active(self.turn.approval.lock(), outcome).await?;
         self.check_cancel(outcome)?;
-        let gate = &self.engine.permissions;
         let decision = self.permission_decision(resolved, call, risk, diff, action);
         match decision {
             Decision::Allow => Ok(false),
@@ -1578,7 +1688,7 @@ impl<'turn> InvocationGateway<'turn> {
                         Some(InvocationStopReason::ApprovalTimedOut { request_id: None });
                     return Err(super::approval_timeout_text(
                         &call.name,
-                        &crate::tools::host_slots::secs_label(self.engine.approval_timeout),
+                        &crate::tools::host_slots::secs_label(self.engine.approval_timeout()),
                         true,
                     ));
                 }
@@ -1594,7 +1704,6 @@ impl<'turn> InvocationGateway<'turn> {
                 }
                 let request_id = next_request_id();
                 outcome.audit.approval_request_id = Some(request_id);
-                let _route = self.engine.route_child_approval(request_id);
                 self.set_state(
                     AgentState::AwaitingToolConfirmation {
                         tool_name: call.name.clone(),
@@ -1604,22 +1713,31 @@ impl<'turn> InvocationGateway<'turn> {
                 )
                 .await?;
                 let actions = Vec::new();
-                let _ = self.io.ui_tx.send(UiEvent::ApprovalRequested {
+                let event = UiEvent::ApprovalRequested {
                     request_id,
                     tool_name: call.name.clone(),
                     diff: diff_summary,
                     fuzzy,
                     actions,
                     child_id: self.engine.child_id(),
-                });
-                let wait =
-                    self.engine
-                        .wait_for_decision(request_id, &self.io.cancel, self.deadline());
+                };
+                let _route = self.engine.route_child_approval(request_id, &event);
+                let registration = _route
+                    .is_none()
+                    .then(|| self.engine.approvals.register(request_id, &event));
+                let _ = self.io.ui_tx.send(event);
+                let wait = self.engine.wait_for_decision(
+                    request_id,
+                    &self.io.cancel,
+                    self.deadline(),
+                    &self.io.ui_tx,
+                );
                 let verdict = if self.binding().is_some() {
                     self.active(wait, outcome).await?
                 } else {
                     wait.await
                 };
+                drop(registration);
                 match verdict {
                     DecisionWait::Cancelled => {
                         outcome.status = InvocationStatus::Cancelled;
@@ -1646,7 +1764,7 @@ impl<'turn> InvocationGateway<'turn> {
                         outcome.status = InvocationStatus::TimedOut;
                         Err(super::approval_timeout_text(
                             &call.name,
-                            &crate::tools::host_slots::secs_label(self.engine.approval_timeout),
+                            &crate::tools::host_slots::secs_label(self.engine.approval_timeout()),
                             false,
                         ))
                     }
@@ -1665,20 +1783,7 @@ impl<'turn> InvocationGateway<'turn> {
                         }
                         self.check_cancel(outcome)?;
                         outcome.audit.approval_request_id = Some(request_id);
-                        let denied = {
-                            let gate = gate.read().unwrap_or_else(|e| e.into_inner());
-                            let decision = gate.decide(
-                                &call.name,
-                                resolved.class(),
-                                resolved.readonly(),
-                                risk,
-                                diff,
-                            );
-                            match action {
-                                Some(action) => gate.escalate(&call.name, action, decision, diff),
-                                None => decision,
-                            }
-                        };
+                        let denied = self.permission_decision(resolved, call, risk, diff, action);
                         if let Decision::Deny { reason } = denied {
                             outcome.status = InvocationStatus::Denied;
                             return Err(reason);

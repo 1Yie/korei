@@ -736,6 +736,7 @@ async fn scoped_background_children_require_bound_services_keep_own_authority_an
             phases: phases.clone(),
         }));
         ctx.install_subagent(spawner);
+        let owner = ctx.child_owner().unwrap();
         let global_cancel = Arc::new(AtomicBool::new(false));
         delegate::install_background_cancel(&mut ctx, global_cancel.clone());
         let (mut engine, io, _) = harness(vec![delegate::spec(), delegate::answer_child_spec()]);
@@ -763,14 +764,14 @@ async fn scoped_background_children_require_bound_services_keep_own_authority_an
                 out.content
             );
             scope.close().await.unwrap();
-            assert!(delegate::active_children(session).is_empty());
+            assert!(delegate::active_children(owner).is_empty());
             continue;
         }
         assert!(out.ok(), "{}", out.content);
         tokio::time::timeout(Duration::from_secs(2), entered.notified())
             .await
             .unwrap();
-        let child_id = delegate::active_children(session)[0];
+        let child_id = delegate::active_children(owner)[0];
         assert_eq!(critical_runs.load(Ordering::SeqCst), 0);
         let mut other_ctx = ToolCtx::new().with_session(session);
         other_ctx.install_subagent(scope.ctx().subagent().unwrap().0.clone());
@@ -792,8 +793,8 @@ async fn scoped_background_children_require_bound_services_keep_own_authority_an
         );
         other.close().await.unwrap();
         scope.close().await.unwrap();
-        assert!(delegate::active_children(session).is_empty());
-        assert!(delegate::active_child_infos(session).is_empty());
+        assert!(delegate::active_children(owner).is_empty());
+        assert!(delegate::active_child_infos(owner).is_empty());
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
         assert!(!global_cancel.load(Ordering::SeqCst));
         assert!(!io.cancel.load(Ordering::SeqCst));
@@ -1005,6 +1006,7 @@ async fn scoped_code_mode_children_require_a_handler_and_keep_child_authority() 
         phases: phases.clone(),
     }));
     ctx.install_subagent(spawner);
+    let owner = ctx.child_owner().unwrap();
     let global_cancel = Arc::new(AtomicBool::new(false));
     delegate::install_background_cancel(&mut ctx, global_cancel.clone());
     let (mut engine, io, _) = harness(vec![delegate::spec()]);
@@ -1036,7 +1038,7 @@ async fn scoped_code_mode_children_require_a_handler_and_keep_child_authority() 
         missing.content
     );
     assert!(provider.calls.lock().unwrap().is_empty());
-    assert!(delegate::active_children(session).is_empty());
+    assert!(delegate::active_children(owner).is_empty());
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert_eq!(writes.load(Ordering::SeqCst), 0);
     ready.store(true, Ordering::SeqCst);
@@ -1072,7 +1074,7 @@ async fn scoped_code_mode_children_require_a_handler_and_keep_child_authority() 
     assert_eq!(reads.load(Ordering::SeqCst), 2);
     assert_eq!(writes.load(Ordering::SeqCst), 0);
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
-    assert!(delegate::active_children(session).is_empty());
+    assert!(delegate::active_children(owner).is_empty());
     assert!(!global_cancel.load(Ordering::SeqCst));
     assert!(!io.cancel.load(Ordering::SeqCst));
     let phases = phases.lock().unwrap();
@@ -1277,6 +1279,126 @@ impl PluginRouter for Router {
         self.runs.fetch_add(1, Ordering::SeqCst);
         Some(Ok(ToolResult::text("plugin")))
     }
+}
+
+#[derive(Default)]
+struct Role {
+    log: Arc<Mutex<Vec<String>>>,
+    restricted: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl agent_kernel::engine::RoundRouter for Role {
+    async fn select(
+        &mut self,
+        _: &[agent_llm_core::types::ChatMessage],
+        _: Option<&Value>,
+        _: &ToolRegistry,
+        _: &str,
+    ) -> Result<Option<agent_kernel::engine::RoundModel>, String> {
+        Ok(None)
+    }
+    fn allows(&self, name: &str, _: Option<&ToolSpec>) -> bool {
+        !self.restricted.load(Ordering::SeqCst) || matches!(name, "probe" | "batch_execute")
+    }
+    fn tool_succeeded(&self, _: &Arc<ToolCtx>, name: &str, _: Option<ToolClass>, _: &Value) {
+        self.log.lock().unwrap().push(name.to_owned());
+    }
+    fn recover(&mut self) -> bool {
+        false
+    }
+    fn finished(&mut self, _: Option<(u32, u32, u32)>, _: bool) {}
+}
+
+#[tokio::test]
+async fn script_discovery_uses_the_role_and_only_successful_calls_inform_routing() {
+    let role = Role::default();
+    let log = role.log.clone();
+    let restricted = role.restricted.clone();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (mut engine, io, _) = harness(vec![
+        tool("probe", true, runs.clone()),
+        tool("hidden", false, runs.clone()),
+        agent_kernel::tools::batch::spec(),
+    ]);
+    let handle: PluginHandle = Default::default();
+    *handle.write().unwrap() = Some(Arc::new(Router {
+        name: "external",
+        runs: runs.clone(),
+    }));
+    engine.set_plugins(handle);
+    engine.set_round_router(Some(Box::new(role)));
+    let turn = InvocationTurn::default();
+    let gateway = engine
+        .invocation_gateway(&io, &turn, None)
+        .with_script_parent("code_mode".into());
+    assert_eq!(gateway.list().unwrap().len(), 4);
+    let plugin = gateway.describe("external").unwrap();
+    let direct = Router {
+        name: "external",
+        runs: runs.clone(),
+    }
+    .exported_tools();
+    assert_eq!(plugin.parameters, direct[0]["function"]["parameters"]);
+    assert!(gateway.describe("hidden").is_ok());
+    restricted.store(true, Ordering::SeqCst);
+    let names: Vec<_> = gateway
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(names, ["batch_execute", "probe"]);
+    for hidden in ["hidden", "external"] {
+        assert!(gateway.describe(hidden).is_err());
+        assert!(
+            gateway
+                .invoke(request(hidden, hidden, r#"{"value":1}"#))
+                .await
+                .denied
+        );
+    }
+    assert!(!gateway.invoke(request("bad", "probe", "{}")).await.ok());
+    assert!(gateway
+        .invoke(request("ok", "probe", r#"{"value":1}"#))
+        .await
+        .ok());
+    assert_eq!(*log.lock().unwrap(), ["probe"]);
+    let mixed = r#"{"calls":[{"tool":"probe","args":{"value":2}},{}]}"#;
+    let batch = gateway
+        .invoke(request("batch", "batch_execute", mixed))
+        .await;
+    assert!(batch.ok(), "{}", batch.content);
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert_eq!(*log.lock().unwrap(), ["probe", "probe", "batch_execute"]);
+    restricted.store(false, Ordering::SeqCst);
+    assert!(gateway
+        .invoke(request("write", "hidden", r#"{"value":3}"#))
+        .await
+        .ok());
+    assert!(gateway
+        .invoke(request("plugin", "external", r#"{"value":4}"#))
+        .await
+        .ok());
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["probe", "probe", "batch_execute", "hidden", "external"]
+    );
+}
+
+#[test]
+fn script_and_direct_calls_advertise_the_same_batch_envelope() {
+    let mut registry = ToolRegistry::new();
+    registry.register(agent_kernel::tools::batch::spec());
+    let (engine, io, _) = harness(vec![agent_kernel::tools::batch::spec()]);
+    let turn = InvocationTurn::default();
+    let gateway = engine.invocation_gateway(&io, &turn, None);
+    let public = gateway.describe("batch_execute").unwrap().parameters;
+    assert_eq!(public["type"], "object");
+    assert_eq!(
+        public,
+        registry.request_schema()[0]["function"]["parameters"]
+    );
 }
 
 #[tokio::test]

@@ -115,7 +115,10 @@ fn tool_row(history: &[ChatMessage], call_id: &str) -> String {
 /// The id of `session`'s running child, once its provider has been asked — the
 /// signal that the delegate call is really in flight, so the cancel lands
 /// mid-turn instead of before the dispatch.
-async fn wait_for_running_child(session: i64, provider: &ScriptedProvider) -> u64 {
+async fn wait_for_running_child(
+    session: agent_kernel::tools::delegate::ChildOwner,
+    provider: &ScriptedProvider,
+) -> u64 {
     for _ in 0..300 {
         let asked = !provider.reasoning_efforts.lock().unwrap().is_empty();
         if let Some(id) = active_children(session).first().copied() {
@@ -147,6 +150,7 @@ async fn a_cancelled_delegate_records_the_child_id() {
     let mut ctx = ToolCtx::new().with_session(CANCEL_SESSION);
     ctx.cancel = Some(cancel.clone());
     ctx.install_subagent(spawner(child.clone(), host.clone()));
+    let owner = ctx.child_owner().unwrap();
     let ctx = Arc::new(ctx);
 
     let mut engine = Engine::new(
@@ -176,7 +180,7 @@ async fn a_cancelled_delegate_records_the_child_id() {
         (out, history)
     });
 
-    let child_id = wait_for_running_child(CANCEL_SESSION, &child).await;
+    let child_id = wait_for_running_child(owner, &child).await;
     // The child is held at its provider gate, so the cancel lands mid-turn.
     let started = std::time::Instant::now();
     cancel.store(true, Ordering::Relaxed);
@@ -279,6 +283,7 @@ async fn a_cancelled_parallel_batch_marks_every_child() {
     let mut ctx = ToolCtx::new().with_session(PARALLEL_SESSION);
     ctx.cancel = Some(cancel.clone());
     ctx.install_subagent(spawner(Arc::new(StalledProvider), host.clone()));
+    let owner = ctx.child_owner().unwrap();
     let ctx = Arc::new(ctx);
 
     let delegate = agent_kernel::tools::delegate::spec();
@@ -293,12 +298,12 @@ async fn a_cancelled_parallel_batch_marks_every_child() {
     // Both children have to be up before the cancel, or one section would be a
     // child that never ran.
     for _ in 0..300 {
-        if active_children(PARALLEL_SESSION).len() == 2 {
+        if active_children(owner).len() == 2 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let ids = active_children(PARALLEL_SESSION);
+    let ids = active_children(owner);
     assert_eq!(ids.len(), 2, "both children must be running: {ids:?}");
     cancel.store(true, Ordering::Relaxed);
 

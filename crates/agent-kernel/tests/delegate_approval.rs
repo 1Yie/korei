@@ -13,12 +13,10 @@ use agent_ipc::UiEvent;
 use agent_kernel::channels::UiSink;
 use agent_kernel::permissions::{PermissionGate, PermissionMode};
 use agent_kernel::tools::delegate::{ChildRoute, SubagentSpawner};
-use agent_kernel::tools::registry::{
-    ToolClass, ToolCtx, ToolRegistry, ToolResult, ToolSpec,
-};
-use agent_tool::{CallRisk, Review};
+use agent_kernel::tools::registry::{ToolClass, ToolCtx, ToolRegistry, ToolResult, ToolSpec};
 use agent_llm_core::types::StreamChunk;
 use agent_testkit::ScriptedProvider;
+use agent_tool::{CallRisk, Review};
 use futures::FutureExt;
 
 /// A tool that always needs permission and counts how often it ran.
@@ -103,6 +101,7 @@ async fn a_childs_approval_is_asked_and_answered_across_engines() {
     let mut ctx = ToolCtx::new();
     ctx.install_subagent(spawner(provider, runs.clone()));
     ctx.install_ui(sink);
+    let owner = ctx.child_owner().unwrap();
     let ctx = Arc::new(ctx);
 
     let delegate = agent_kernel::tools::delegate::spec();
@@ -138,7 +137,13 @@ async fn a_childs_approval_is_asked_and_answered_across_engines() {
     assert_eq!(runs.load(Ordering::Relaxed), 0, "nothing ran unapproved");
 
     assert!(
-        agent_kernel::tools::delegate::deliver_child_decision(request_id, true, None),
+        agent_kernel::tools::delegate::deliver_child_decision(
+            owner,
+            child_id.unwrap(),
+            request_id,
+            true,
+            None
+        ),
         "the verdict must find the child that asked"
     );
     let report = tokio::time::timeout(Duration::from_secs(5), call)
@@ -151,7 +156,11 @@ async fn a_childs_approval_is_asked_and_answered_across_engines() {
         "{}",
         report.content
     );
-    assert_eq!(runs.load(Ordering::Relaxed), 1, "the approved call ran once");
+    assert_eq!(
+        runs.load(Ordering::Relaxed),
+        1,
+        "the approved call ran once"
+    );
 }
 
 /// A refusal is a refusal: the child does not run the call, and it still ends
@@ -165,17 +174,23 @@ async fn a_denied_child_reports_rather_than_hanging() {
     let mut ctx = ToolCtx::new();
     ctx.install_subagent(spawner(provider, runs.clone()));
     ctx.install_ui(sink);
+    let owner = ctx.child_owner().unwrap();
     let ctx = Arc::new(ctx);
 
     let delegate = agent_kernel::tools::delegate::spec();
     let call = tokio::spawn(async move {
         (delegate.exec)(serde_json::json!({ "task": "write the file" }), ctx).await
     });
-    let request_id = tokio::time::timeout(Duration::from_secs(5), async {
+    let (request_id, child_id) = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             while let Some(ev) = rx.try_recv() {
-                if let UiEvent::ApprovalRequested { request_id, .. } = ev {
-                    return request_id;
+                if let UiEvent::ApprovalRequested {
+                    request_id,
+                    child_id,
+                    ..
+                } = ev
+                {
+                    return (request_id, child_id.unwrap());
                 }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -185,12 +200,184 @@ async fn a_denied_child_reports_rather_than_hanging() {
     .expect("the child's card must reach the parent stream");
 
     assert!(agent_kernel::tools::delegate::deliver_child_decision(
-        request_id,
-        false,
-        None
+        owner, child_id, request_id, false, None
     ));
     let _ = tokio::time::timeout(Duration::from_secs(5), call)
         .await
         .expect("a denied child still ends its turn");
     assert_eq!(runs.load(Ordering::Relaxed), 0, "a denied call never runs");
+}
+
+#[tokio::test]
+async fn child_rechecks_live_parent_gate_before_requesting_approval() {
+    let provider = Arc::new(ScriptedProvider::new());
+    child_writes_then_reports(&provider);
+    let release = Arc::new(tokio::sync::Notify::new());
+    *provider.gate.lock().unwrap() = Some(release.clone());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (sink, mut rx) = UiSink::channel();
+    let mut ctx = ToolCtx::new();
+    let gate = Arc::new(std::sync::RwLock::new(PermissionGate::from_mode_str(
+        "auto",
+    )));
+    ctx.install_subagent(spawner(provider.clone(), runs.clone()).with_parent_gate(gate.clone()));
+    ctx.install_ui(sink);
+    let delegate = agent_kernel::tools::delegate::spec();
+    let call = tokio::spawn(async move {
+        (delegate.exec)(
+            serde_json::json!({ "task": "write the file" }),
+            Arc::new(ctx),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while provider.gate.lock().unwrap().is_some() {
+            tokio::task::yield_now().await;
+        }
+        *gate.write().unwrap() = PermissionGate::from_mode_str("dontAsk");
+        release.notify_one();
+        call.await.unwrap().unwrap();
+    })
+    .await
+    .expect("a tightened gate must not park on an approval");
+    while let Some(ev) = rx.try_recv() {
+        assert!(!matches!(ev, UiEvent::ApprovalRequested { .. }));
+    }
+    assert_eq!(runs.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn stopping_a_parked_child_is_scoped_and_retires_its_approval() {
+    use agent_kernel::tools::delegate::{abort_child, deliver_child_decision, ChildOwner};
+    let provider = Arc::new(ScriptedProvider::new());
+    child_writes_then_reports(&provider);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (sink, mut rx) = UiSink::channel();
+    let mut ctx = ToolCtx::new();
+    ctx.install_subagent(spawner(provider, runs.clone()));
+    ctx.install_ui(sink);
+    let owner = ctx.child_owner().unwrap();
+    let delegate = agent_kernel::tools::delegate::spec();
+    let call = tokio::spawn(async move {
+        (delegate.exec)(serde_json::json!({"task":"write"}), Arc::new(ctx)).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(UiEvent::ApprovalRequested {
+                child_id: Some(id),
+                request_id,
+                ..
+            }) = rx.try_recv()
+            {
+                assert!(!abort_child(ChildOwner::new(), id));
+                assert!(abort_child(owner, id));
+                let error = call.await.unwrap().unwrap_err().to_string();
+                assert!(error.contains("subagent cancelled"), "{error}");
+                assert!(!deliver_child_decision(owner, id, request_id, true, None));
+                assert_eq!(runs.load(Ordering::Relaxed), 0);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn detached_approval_observes_timeout_changes_while_parked() {
+    let provider = Arc::new(ScriptedProvider::new());
+    child_writes_then_reports(&provider);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (sink, mut rx) = UiSink::channel();
+    let mut ctx = ToolCtx::new();
+    ctx.install_subagent(spawner(provider.clone(), runs.clone()));
+    ctx.install_ui(sink);
+    let ctx = Arc::new(ctx);
+    let mut parent = agent_kernel::engine::Engine::new(
+        provider,
+        Arc::new(ToolRegistry::child_builtins()),
+        ctx.clone(),
+        "test",
+        0.0,
+    );
+    parent.set_approval_timeout(Duration::ZERO);
+    let delegate = agent_kernel::tools::delegate::spec();
+    (delegate.exec)(serde_json::json!({"task":"write","background":true}), ctx)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut asked = None;
+        loop {
+            match rx.try_recv() {
+                Some(UiEvent::ApprovalRequested {
+                    child_id: Some(id),
+                    request_id,
+                    ..
+                }) => {
+                    asked = Some((id, request_id));
+                    parent.set_approval_timeout(Duration::from_millis(100));
+                }
+                Some(UiEvent::ApprovalTimedOut {
+                    child_id: Some(id),
+                    request_id,
+                }) => {
+                    assert_eq!(asked, Some((id, request_id)));
+                    assert_eq!(runs.load(Ordering::Relaxed), 0);
+                    break;
+                }
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn immediate_background_stop_closes_the_card_before_the_first_poll() {
+    use agent_kernel::tools::delegate::{abort_child, active_children};
+    let provider = Arc::new(ScriptedProvider::new());
+    let (sink, mut rx) = UiSink::channel();
+    let mut ctx = ToolCtx::new();
+    ctx.install_subagent(spawner(provider.clone(), Default::default()));
+    ctx.install_ui(sink);
+    let owner = ctx.child_owner().unwrap();
+    let ctx = Arc::new(ctx);
+    let delegate = agent_kernel::tools::delegate::spec();
+    for task in ["first", "sibling"] {
+        (delegate.exec)(
+            serde_json::json!({"task":task,"background":true}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    }
+    let mut ids = active_children(owner);
+    ids.sort_unstable();
+    assert_eq!(ids.len(), 2);
+    assert!(
+        matches!(rx.try_recv(),Some(UiEvent::ToolCallStarted {child_id:Some(id),..}) if id==ids[0])
+    );
+    assert!(abort_child(owner, ids[0]));
+    assert_eq!(active_children(owner), [ids[1]]);
+    assert!(abort_child(owner, ids[1]));
+    tokio::task::yield_now().await;
+    let mut closed = vec![];
+    while let Some(event) = rx.try_recv() {
+        if let UiEvent::ToolCallFinished {
+            child_id: Some(id),
+            ok: false,
+            content,
+            ..
+        } = event
+        {
+            assert_eq!(content, "已中断");
+            closed.push(id);
+        }
+    }
+    closed.sort_unstable();
+    assert_eq!(closed, ids);
+    assert!(provider.calls.lock().unwrap().is_empty());
 }

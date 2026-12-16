@@ -168,6 +168,13 @@ impl ToolRegistry {
         self.filtered(|s| s.readonly)
     }
 
+    pub(crate) fn request_parameters(spec: &ToolSpec) -> &serde_json::Value {
+        spec.schema
+            .get("request_parameters")
+            .or_else(|| spec.schema.get("parameters"))
+            .unwrap_or(&spec.schema)
+    }
+
     /// The `tools` array for an LLM request (OpenAI `function` shape).
     pub fn request_schema(&self) -> serde_json::Value {
         let tools: Vec<serde_json::Value> = self
@@ -181,8 +188,7 @@ impl ToolRegistry {
                         "description": s.schema["description"].clone(),
                         // Some parsers accept legacy shapes beyond the canonical
                         // object an LLM can declare as function parameters.
-                        "parameters": s.schema.get("request_parameters")
-                            .unwrap_or(&s.schema["parameters"]),
+                        "parameters": Self::request_parameters(s),
                     }
                 })
             })

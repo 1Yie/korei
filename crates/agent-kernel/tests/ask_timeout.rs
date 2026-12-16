@@ -59,6 +59,52 @@ fn timed_out_questions(events: &[UiEvent]) -> Vec<u64> {
 }
 
 #[tokio::test]
+async fn simultaneous_questions_keep_one_answerable_card_and_ignore_stale_replies() {
+    let (_, ask, mut events) = ask_ctx(Duration::ZERO);
+    let mut first = Box::pin(ask.ask("first".into(), vec![], None));
+    let mut second = Box::pin(ask.ask("second".into(), vec![], None));
+    assert!(futures::poll!(&mut first).is_pending());
+    let Some(UiEvent::QuestionAsked { request_id, .. }) = events.try_recv() else {
+        panic!("missing first question")
+    };
+    assert!(futures::poll!(&mut second).is_pending());
+    assert!(events.try_recv().is_none());
+    assert!(ask.answer(request_id, "one".into()));
+    first.await.unwrap();
+    assert!(futures::poll!(&mut second).is_pending());
+    let Some(UiEvent::QuestionAsked {
+        request_id: next, ..
+    }) = events.try_recv()
+    else {
+        panic!("missing next question")
+    };
+    assert!(!ask.answer(request_id, "late".into()));
+    assert!(ask.answer(next, "two".into()));
+    second.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_waiters_and_dropped_questions_leave_no_parked_answer() {
+    let (_, ask, mut events) = ask_ctx(Duration::ZERO);
+    let mut active = Box::pin(ask.ask("active".into(), vec![], None));
+    assert!(futures::poll!(&mut active).is_pending());
+    let Some(UiEvent::QuestionAsked { request_id, .. }) = events.try_recv() else {
+        panic!("missing question")
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut waiting = Box::pin(ask.ask("waiting".into(), vec![], Some(cancel.clone())));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    cancel.store(true, Ordering::Release);
+    assert!(tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .unwrap()
+        .is_err());
+    assert!(events.try_recv().is_none());
+    drop(active);
+    assert!(!ask.answer(request_id, "late".into()));
+}
+
+#[tokio::test]
 async fn an_answer_before_the_deadline_is_returned() {
     let (ctx, ask, mut ui_rx) = ask_ctx(Duration::from_secs(30));
     let answerer = ask.clone();
@@ -67,7 +113,10 @@ async fn an_answer_before_the_deadline_is_returned() {
         async {
             while let Some(ev) = ui_rx.recv().await {
                 if let UiEvent::QuestionAsked { request_id, .. } = ev {
-                    assert!(answerer.answer(request_id, "korei".into()), "the card is parked");
+                    assert!(
+                        answerer.answer(request_id, "korei".into()),
+                        "the card is parked"
+                    );
                     return request_id;
                 }
             }
@@ -204,4 +253,32 @@ async fn an_identical_question_after_a_timeout_is_not_shown_again() {
     let events = drain(&mut ui_rx);
     assert_eq!(asked_ids(&events).len(), 1, "only one card: {events:#?}");
     assert_eq!(timed_out_questions(&events).len(), 1, "{events:#?}");
+}
+
+#[tokio::test]
+async fn simultaneous_questions_reject_foreign_and_duplicate_answers() {
+    let (_, a, mut first) = ask_ctx(Duration::from_secs(5));
+    let (_, b, mut second) = ask_ctx(Duration::from_secs(5));
+    let ask = |channel: Arc<AskChannel>| {
+        tokio::spawn(async move { channel.ask("choose".into(), vec![], None).await.unwrap() })
+    };
+    let left = ask(a.clone());
+    let right = ask(b.clone());
+    let Some(UiEvent::QuestionAsked { request_id: x, .. }) = first.recv().await else {
+        panic!()
+    };
+    let Some(UiEvent::QuestionAsked { request_id: y, .. }) = second.recv().await else {
+        panic!()
+    };
+    assert_ne!(x, y);
+    assert!(!b.answer(x, "wrong".into()));
+    assert!(
+        matches!(b.pending_question(), Some(UiEvent::QuestionAsked { request_id, .. }) if request_id == y)
+    );
+    assert!(b.answer(y, "right".into()));
+    assert!(!b.answer(y, "duplicate".into()));
+    assert!(b.pending_question().is_none());
+    assert!(a.answer(x, "left".into()));
+    left.await.unwrap();
+    right.await.unwrap();
 }
