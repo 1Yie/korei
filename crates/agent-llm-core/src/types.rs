@@ -86,10 +86,7 @@ pub enum NoticeKind {
     /// like a plain system row: it is historical context, not a live
     /// instruction. Each adapter emits it at user privilege instead.
     CompactedMemory,
-    /// UI-only compaction card row (`ChatMessage::compaction`) — the
-    /// persisted before/after accounting the frontend replays as a
-    /// compaction card. Dropped from every provider wire body: it is
-    /// render metadata, never context for the model.
+    /// Display-only completion marker with usage metadata for replay.
     Compacted,
     /// UI-only product card (`ChatMessage::card`). Persisted as its kind
     /// string (`"plan"`), so earlier snapshots read back unchanged. Adapters
@@ -233,6 +230,9 @@ pub struct ChatMessage {
     /// `None` on old snapshots and on rounds that produced no trace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
+    /// Attribution for text reasoning. Older messages may lack this marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_model: Option<String>,
     /// Wall-clock duration (ms) of the activity this message records —
     /// `role=tool`: the call's dispatch-to-result span; `role=assistant`:
     /// the reasoning block's first→last delta span. Persisted so a replayed
@@ -282,6 +282,12 @@ impl ChatMessage {
         self
     }
 
+    pub fn with_model_reasoning(mut self, model: &str, reasoning: String) -> Self {
+        self = self.with_reasoning(Some(reasoning));
+        self.reasoning_model = self.reasoning.as_ref().map(|_| model.to_owned());
+        self
+    }
+
     /// Stamp the activity duration — reasoning span on assistant rows,
     /// dispatch span on tool results.
     pub fn with_duration_ms(mut self, ms: Option<i64>) -> Self {
@@ -301,6 +307,7 @@ impl ChatMessage {
             images: Vec::new(),
             reasoning: None,
             duration_ms: None,
+            reasoning_model: None,
             provider_state: None,
         }
     }
@@ -316,6 +323,7 @@ impl ChatMessage {
             images: Vec::new(),
             reasoning: None,
             duration_ms: None,
+            reasoning_model: None,
             provider_state: None,
         }
     }
@@ -337,6 +345,7 @@ impl ChatMessage {
             images: Vec::new(),
             reasoning: None,
             duration_ms: None,
+            reasoning_model: None,
             provider_state: None,
         }
     }
@@ -355,6 +364,7 @@ impl ChatMessage {
             images: Vec::new(),
             reasoning: None,
             duration_ms: None,
+            reasoning_model: None,
             provider_state: None,
         }
     }
@@ -379,6 +389,7 @@ impl ChatMessage {
             images: Vec::new(),
             reasoning: None,
             duration_ms: None,
+            reasoning_model: None,
             provider_state: None,
         }
     }
@@ -397,6 +408,7 @@ impl ChatMessage {
             images: Vec::new(),
             reasoning: None,
             duration_ms: None,
+            reasoning_model: None,
             provider_state: None,
         }
     }
@@ -420,6 +432,7 @@ impl ChatMessage {
             images: Vec::new(),
             reasoning: None,
             duration_ms: None,
+            reasoning_model: None,
             provider_state: None,
         }
     }
@@ -465,29 +478,23 @@ impl ChatMessage {
             images: Vec::new(),
             reasoning: None,
             duration_ms: None,
+            reasoning_model: None,
             provider_state: None,
         }
     }
-    /// The persisted compaction card — a JSON payload (`before_tokens`,
-    /// `after_tokens`, `removed_messages`, `manual`, `note`) the frontend
-    /// renders as the compaction card on replay. `NoticeKind::Compacted`
-    /// rows are dropped by every adapter, so the note here never costs wire
-    /// tokens; the model sees the summary through the `compacted_memory`
-    /// row. `manual` keeps the user-run `/compact` card a standalone block
-    /// on replay instead of folding it into the previous turn.
+    /// Lightweight position and usage metadata for the completion status.
+    /// The model's summary lives only on the hidden memory row.
     pub fn compaction(
         before_tokens: u32,
         after_tokens: u32,
         removed_messages: u32,
         manual: bool,
-        note: &str,
     ) -> Self {
         let payload = serde_json::json!({
             "before_tokens": before_tokens,
             "after_tokens": after_tokens,
             "removed_messages": removed_messages,
             "manual": manual,
-            "note": note,
         });
         Self {
             role: Role::System,
@@ -500,6 +507,7 @@ impl ChatMessage {
             images: Vec::new(),
             reasoning: None,
             duration_ms: None,
+            reasoning_model: None,
             provider_state: None,
         }
     }
@@ -517,6 +525,7 @@ impl ChatMessage {
             images: Vec::new(),
             reasoning: None,
             duration_ms: None,
+            reasoning_model: None,
             provider_state: None,
         }
     }
@@ -532,6 +541,7 @@ impl ChatMessage {
             images: Vec::new(),
             reasoning: None,
             duration_ms: None,
+            reasoning_model: None,
             provider_state: None,
         }
     }
@@ -558,6 +568,7 @@ impl ChatMessage {
             images: Vec::new(),
             reasoning: None,
             duration_ms: None,
+            reasoning_model: None,
             provider_state: None,
         }
     }
@@ -650,6 +661,16 @@ pub enum StreamChunk {
     ProviderState(ProviderState),
     /// User-visible text delta.
     ContentDelta(String),
+    /// In-progress model bytes for liveness and loop detection only.
+    /// Never feed these to a tool assembler or persist them as calls.
+    ToolCallPreview(String),
+    /// Failed terminal. Account for usage without committing tool calls.
+    Interrupted {
+        reason: String,
+        prompt_tokens: Option<u32>,
+        completion_tokens: Option<u32>,
+        cached_tokens: Option<u32>,
+    },
     /// Tool-call fragment — id/name arrive once, arguments stream as JSON shards under
     /// `args_delta`.
     ///
@@ -974,10 +995,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compaction_card_roundtrips_the_frontend_payload() {
-        // The card row is persisted verbatim and parsed by the webview —
-        // field names are part of the frontend contract.
-        let m = ChatMessage::compaction(126_995, 64_019, 77, true, "merged summary");
+    fn compaction_status_roundtrips_without_duplicate_summary() {
+        let m = ChatMessage::compaction(126_995, 64_019, 77, true);
         assert_eq!(m.role, Role::System);
         assert_eq!(m.notice, Some(NoticeKind::Compacted));
         let payload: serde_json::Value =
@@ -986,7 +1005,7 @@ mod tests {
         assert_eq!(payload["after_tokens"], 64_019);
         assert_eq!(payload["removed_messages"], 77);
         assert_eq!(payload["manual"], true);
-        assert_eq!(payload["note"], "merged summary");
+        assert!(payload.get("note").is_none());
 
         // Notice kind serializes to the snake_case string the TS union
         // matches on.
@@ -1155,6 +1174,7 @@ mod tests {
             images: Vec::new(),
             reasoning: None,
             duration_ms: None,
+            reasoning_model: None,
             provider_state: None,
         };
         let j = serde_json::to_string(&m).unwrap();

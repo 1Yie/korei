@@ -38,6 +38,8 @@ pub enum AgentEvent {
 /// provider output at the engine's ~120 char/event coalescing — a shell that
 /// lags that far behind has bigger problems than this queue.
 pub const UI_CHANNEL_CAP: usize = 8192;
+// Also bound a coalesced tail when a consumer stops draining entirely.
+const MAX_MERGED_BYTES: usize = 256 * 1024;
 pub const CMD_CHANNEL_CAP: usize = 32;
 
 /// Delivery counters for one session's UI queue. Cheap atomics only — the
@@ -96,10 +98,6 @@ impl SendError {
 
 struct UiQueue {
     queue: Mutex<VecDeque<UiEvent>>,
-    /// Capacity-1 doorbell. Producers ring it after enqueuing; a full bell
-    /// just means a wake-up is already pending, so the consumer cannot miss
-    /// an entry the way a bare `Notify` race would allow.
-    bell: mpsc::Sender<()>,
     closed: AtomicBool,
     stats: UiStats,
 }
@@ -109,6 +107,8 @@ struct UiQueue {
 /// actor all feed (and can report on) the same stream.
 #[derive(Clone)]
 pub struct UiSink {
+    // Only producers own the sender. Dropping the last one wakes recv.
+    bell: mpsc::Sender<()>,
     inner: Arc<UiQueue>,
 }
 
@@ -127,12 +127,12 @@ impl UiSink {
         let (bell, bell_rx) = mpsc::channel::<()>(1);
         let inner = Arc::new(UiQueue {
             queue: Mutex::new(VecDeque::new()),
-            bell,
             closed: AtomicBool::new(false),
             stats: UiStats::default(),
         });
         (
             UiSink {
+                bell,
                 inner: inner.clone(),
             },
             UiReceiver {
@@ -151,6 +151,9 @@ impl UiSink {
             return Err(SendError::Closed(ev));
         }
         let mut queue = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if self.inner.closed.load(Ordering::Relaxed) {
+            return Err(SendError::Closed(ev));
+        }
         let under_watermark = queue.len() < UI_CHANNEL_CAP;
         match ev {
             // Deltas merge only with a tail from the *same* stream: a delegated
@@ -174,7 +177,10 @@ impl UiSink {
                     child_id: tail_child,
                 }) = queue.back_mut()
                 {
-                    if tail_parent.as_deref() != parent.as_deref() || *tail_child != child_id {
+                    if tail_parent.as_deref() != parent.as_deref()
+                        || *tail_child != child_id
+                        || tail.len().saturating_add(text.len()) > MAX_MERGED_BYTES
+                    {
                         self.inner.stats.dropped.fetch_add(1, Ordering::Relaxed);
                         return Err(SendError::Saturated(UiEvent::TextDelta {
                             text,
@@ -211,7 +217,10 @@ impl UiSink {
                     child_id: tail_child,
                 }) = queue.back_mut()
                 {
-                    if tail_parent.as_deref() != parent.as_deref() || *tail_child != child_id {
+                    if tail_parent.as_deref() != parent.as_deref()
+                        || *tail_child != child_id
+                        || tail.len().saturating_add(text.len()) > MAX_MERGED_BYTES
+                    {
                         self.inner.stats.dropped.fetch_add(1, Ordering::Relaxed);
                         return Err(SendError::Saturated(UiEvent::ReasoningDelta {
                             text,
@@ -241,15 +250,16 @@ impl UiSink {
             .fetch_max(queue.len(), Ordering::Relaxed);
         drop(queue);
         // A full bell means a wake-up is already queued for the consumer.
-        let _ = self.inner.bell.try_send(());
+        let _ = self.bell.try_send(());
         Ok(())
     }
 
     /// Mark the stream finished — sends fail afterwards and a parked consumer
     /// wakes up to drain the tail.
     pub fn close(&self) {
-        self.inner.closed.store(true, Ordering::Relaxed);
-        let _ = self.inner.bell.try_send(());
+        let _queue = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.closed.store(true, Ordering::Release);
+        let _ = self.bell.try_send(());
     }
 
     /// A copy of this queue's counters.
@@ -266,8 +276,8 @@ impl UiReceiver {
             if let Some(ev) = self.pop() {
                 return Some(ev);
             }
-            if self.inner.closed.load(Ordering::Relaxed) || self.bell_closed {
-                return None;
+            if self.inner.closed.load(Ordering::Acquire) || self.bell_closed {
+                return self.pop();
             }
             match self.bell.recv().await {
                 Some(()) => {}
@@ -286,8 +296,8 @@ impl UiReceiver {
     /// draining what is already queued. Used by teardown and by tests that
     /// want "everything emitted so far".
     pub fn close(&self) {
-        self.inner.closed.store(true, Ordering::Relaxed);
-        let _ = self.inner.bell.try_send(());
+        let _queue = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.closed.store(true, Ordering::Release);
     }
 
     /// A copy of this queue's counters.
@@ -511,5 +521,33 @@ mod tests {
         assert_eq!(*child_id, Some(1));
         assert!(text.ends_with("c1c2c3"), "{text}");
         assert_eq!(rx.stats().coalesced, 2);
+    }
+    #[test]
+    fn stalled_consumer_cannot_grow_a_single_delta_forever() {
+        let (tx, _rx) = UiSink::channel();
+        saturate(&tx);
+        assert!(matches!(
+            tx.send(delta(&"a".repeat(MAX_MERGED_BYTES))),
+            Err(SendError::Saturated(_))
+        ));
+        assert_eq!(tx.stats().dropped, 1);
+        tx.send(UiEvent::SystemMessage("still ordered".into()))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_last_producer_wakes_receiver_after_draining() {
+        let (tx, mut rx) = UiSink::channel();
+        let other = tx.clone();
+        drop(tx);
+        other.send(UiEvent::SystemMessage("last".into())).unwrap();
+        drop(other);
+        assert!(matches!(rx.recv().await, Some(UiEvent::SystemMessage(_))));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

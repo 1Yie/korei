@@ -6,6 +6,7 @@
 //! `[REDACTED_<kind>]`.
 
 /// Resolved secret values + the shapes that catch them.
+#[derive(Clone)]
 pub struct EgressMasker {
     /// Concrete secret strings resolved from `keyring:`/`env:` config —
     /// the exact values to scrub (never the `keyring:` handle itself).

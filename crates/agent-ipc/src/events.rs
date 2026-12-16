@@ -37,8 +37,7 @@ pub enum AgentState {
     ExecutingTool {
         tool_name: String,
     },
-    /// A compaction pass is in flight (auto near the window edge, or a
-    /// manual `/compact`) — the UI shows a running card + status row.
+    /// A manual or automatic compaction is in progress.
     Compacting,
     Finished,
     Failed(String),
@@ -115,6 +114,13 @@ pub enum UiEvent {
     /// never opens one. Carries the steer's own words, without the prefix the
     /// model reads.
     UserSteer(String),
+    /// First output of an attempt. A retry supersedes only its own
+    /// preceding attempt, even with several children streaming together.
+    StreamAttempt {
+        id: u64,
+        replaces: Option<u64>,
+        child_id: Option<u64>,
+    },
     /// A token delta (already throttled by the bridge — NOT per SSE chunk).
     /// `parent` is set on a delegated child's deltas so the UI nests them under
     /// that child's capsule instead of mixing them into the turn's draft.
@@ -259,11 +265,7 @@ pub enum UiEvent {
     },
     /// Session-fatal error.
     Error(String),
-    /// A compaction pass finished — older turns were folded into a summary
-    /// note. The UI draws a compaction card (before → after tokens, how
-    /// many messages were merged, the summary itself) and re-bases the
-    /// context meter on `after_tokens` immediately, instead of waiting for
-    /// the next sample's `Usage`.
+    /// A completed pass updates the context meter and settles the status row.
     Compacted {
         before_tokens: u32,
         after_tokens: u32,
@@ -276,9 +278,7 @@ pub enum UiEvent {
         manual: bool,
         note: String,
     },
-    /// A compaction pass started — emitted right before the summarization
-    /// sample so the UI can draw the running card while the (potentially
-    /// slow) pass runs. `manual` mirrors `Compacted`; no accounting yet.
+    /// The summarization request is starting. The active status owns its clock.
     CompactionStarted { manual: bool },
     /// A product-defined event. The kernel forwards it untouched; `kind`
     /// names it for the host's frontends and `payload` is its data.

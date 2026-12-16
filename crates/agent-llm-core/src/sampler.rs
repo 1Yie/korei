@@ -23,6 +23,30 @@ use crate::provider::LlmProvider;
 use crate::provider::ModelParams;
 use crate::types::{ChatMessage, StreamChunk};
 
+/// A transport may commit a request before the first visible delta. Capture
+/// the attempt's flag when opening the stream so even an idle timeout (which
+/// drops the stream without a provider error) respects that commitment.
+#[derive(Clone, Default)]
+pub struct ReplayGuard(Arc<std::sync::atomic::AtomicBool>);
+
+tokio::task_local! {
+    static ATTEMPT: ReplayGuard;
+}
+
+impl ReplayGuard {
+    pub fn current() -> Self {
+        ATTEMPT.try_with(Clone::clone).unwrap_or_default()
+    }
+
+    pub fn forbid(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn blocked(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// No chunk for this long → the stream is wedged; retry.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Stream *establishment* ceiling — `provider.chat_stream` itself is awaited
@@ -89,6 +113,7 @@ pub struct Sampler {
     primary_name: String,
     /// Egress masker — scrubs resolved secrets from outbound request bodies.
     masker: crate::masking::EgressMasker,
+    retry_after_output: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -110,6 +135,19 @@ impl Sampler {
             fallbacks: Vec::new(),
             primary_name: String::new(),
             masker: crate::masking::EgressMasker::new(vec![]),
+            retry_after_output: true,
+        }
+    }
+
+    /// Preserve the session retry policy up to the first output. A different
+    /// deployment needs its own request view and cannot reuse this request.
+    pub fn for_round(&self, provider: Arc<dyn LlmProvider>) -> Self {
+        Self {
+            provider,
+            retry_after_output: false,
+            fallbacks: Vec::new(),
+            primary_name: self.primary_name.clone(),
+            masker: self.masker.clone(),
         }
     }
 
@@ -215,12 +253,39 @@ impl Sampler {
     {
         let mut attempt = 0u32;
         loop {
-            match self
-                .sample_once(provider, req, messages, on_chunk, on_idle)
-                .await
-            {
+            let mut started = false;
+            let replay = ReplayGuard::default();
+            let result = ATTEMPT
+                .scope(
+                    replay.clone(),
+                    self.sample_once(
+                        provider,
+                        req,
+                        messages,
+                        &mut |chunk| {
+                            started |= matches!(
+                                chunk,
+                                StreamChunk::ContentDelta(_)
+                                    | StreamChunk::ReasoningDelta(_)
+                                    | StreamChunk::ToolCallPreview(_)
+                                    | StreamChunk::ToolCallDelta { .. }
+                                    | StreamChunk::Done { .. }
+                            );
+                            on_chunk(chunk);
+                        },
+                        on_idle,
+                    ),
+                )
+                .await;
+            match result {
                 Ok(()) => return Ok(()),
-                Err(e) if !e.retryable() => return Err(e),
+                Err(e)
+                    if replay.blocked()
+                        || !e.retryable()
+                        || (started && !self.retry_after_output) =>
+                {
+                    return Err(e)
+                }
                 Err(e) => {
                     attempt += 1;
                     if attempt >= MAX_RETRIES {
@@ -346,6 +411,7 @@ impl Sampler {
             // arguments, without a single ContentDelta ever arriving.
             let doom_text = match &chunk {
                 StreamChunk::ContentDelta(t) | StreamChunk::ReasoningDelta(t) => Some(t.as_str()),
+                StreamChunk::ToolCallPreview(t) => Some(t.as_str()),
                 StreamChunk::ToolCallDelta { args_delta, .. } => Some(args_delta.as_str()),
                 _ => None,
             };
@@ -370,6 +436,10 @@ impl Sampler {
             // "internal_server_error … upstream error") is a real failure —
             // escalate to Err so the retry loop sees it. Forward the chunk
             // first so the UI still shows the message.
+            if let StreamChunk::Interrupted { reason, .. } = &chunk {
+                on_chunk(&chunk);
+                return Err(SampleError::Stream(format!("fatal: {reason}")));
+            }
             if let StreamChunk::Error(msg) = &chunk {
                 on_chunk(&chunk);
                 return Err(classify_transport_error(msg));
