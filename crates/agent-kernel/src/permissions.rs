@@ -170,10 +170,7 @@ impl PermissionGate {
     /// `can_ask` says whether an escalation can still reach the user: when it
     /// can, a child pauses on a real card instead of denying.
     pub fn child_of(parent: &PermissionGate, can_ask: bool) -> Self {
-        let mut rules = parent.rules.clone();
-        for granted in &parent.session_grants {
-            rules.allow.remove(granted);
-        }
+        let rules = parent.rules.clone();
         Self {
             mode: if parent.mode == PermissionMode::Bypass {
                 PermissionMode::Auto
@@ -245,20 +242,38 @@ impl PermissionGate {
         decision: Decision,
         diff_summary: impl Into<String>,
     ) -> Decision {
+        // A narrower rule can restrict a broad grant but never relax a denial.
+        let scope = format!("{tool_name}:{action}");
+        if self.rules.deny.contains(&scope) {
+            return Decision::Deny {
+                reason: format!("{scope} denied by rule"),
+            };
+        }
         if !matches!(decision, Decision::Allow) {
             return decision;
+        }
+        let can_ask = self.mode != PermissionMode::DontAsk && !self.headless;
+        if self.rules.ask.contains(&scope) {
+            return if can_ask {
+                Decision::Ask {
+                    diff_summary: diff_summary.into(),
+                }
+            } else {
+                Decision::Deny {
+                    reason: format!("{scope} requires human approval"),
+                }
+            };
         }
         let Some(policy) = self.policies.get(tool_name) else {
             return decision;
         };
-        let can_ask = self.mode != PermissionMode::DontAsk && !self.headless;
-        let decision = policy.escalate(
-            action,
-            decision,
-            &self.rules.allow,
-            can_ask,
-            &diff_summary.into(),
-        );
+        let grants = self
+            .rules
+            .allow
+            .union(&self.session_grants)
+            .cloned()
+            .collect();
+        let decision = policy.escalate(action, decision, &grants, can_ask, &diff_summary.into());
         match decision {
             Decision::Ask { .. } if !can_ask => Decision::Deny {
                 reason: format!(
@@ -272,7 +287,6 @@ impl PermissionGate {
     /// Whitelist `tool_name` for the rest of this session. The grant lives on
     /// this gate, dies with the actor, and never changes persistent config.
     pub fn allow_tool_for_session(&mut self, tool_name: &str) {
-        self.rules.allow.insert(tool_name.to_string());
         self.session_grants.insert(tool_name.to_string());
     }
 
@@ -282,11 +296,10 @@ impl PermissionGate {
     /// grant covers the task it was given for, not whatever the session is
     /// asked next.
     pub fn revoke_grants(&mut self, tool_name: &str) -> bool {
-        let was = self.rules.allow.remove(tool_name);
-        self.session_grants.remove(tool_name);
+        let was = self.session_grants.remove(tool_name);
         if let Some(policy) = self.policies.get(tool_name) {
             for rule in policy.grants() {
-                self.rules.allow.remove(&rule);
+                self.session_grants.remove(&rule);
             }
         }
         was
@@ -297,7 +310,6 @@ impl PermissionGate {
     /// whitelisted is a no-op, which is the right answer for a revoke
     /// arriving after the actor dropped the entry some other way.
     pub fn revoke_tool_for_session(&mut self, tool_name: &str) {
-        self.rules.allow.remove(tool_name);
         self.session_grants.remove(tool_name);
     }
 
@@ -360,13 +372,17 @@ impl PermissionGate {
                 diff_summary: diff_summary.into(),
             };
         }
+        // Temporary grants cover ordinary operations only. A higher-risk
+        // invocation above still needs a fresh verdict or a configured rule.
+        let allowed =
+            self.rules.allow.contains(tool_name) || self.session_grants.contains(tool_name);
         // A host policy can require approval above the mode default.
         // Explicit deny still wins; an allow grant skips this requirement.
         if self
             .policies
             .get(tool_name)
             .is_some_and(|p| p.ask_by_default())
-            && !self.rules.allow.contains(tool_name)
+            && !allowed
         {
             if self.mode == PermissionMode::DontAsk {
                 return Decision::Deny {
@@ -384,7 +400,7 @@ impl PermissionGate {
             };
         }
         // 3. Explicit allow.
-        if self.rules.allow.contains(tool_name) {
+        if allowed {
             return Decision::Allow;
         }
         let is_readonly = is_readonly || risk == CallRisk::Readonly;
@@ -872,6 +888,15 @@ mod tests {
         g.allow_tool_for_session("bash");
         assert!(matches!(
             g.decide("bash", None, false, CallRisk::RequiresApproval, ""),
+            Decision::Ask { .. }
+        ));
+        g.merge_rules(PermissionRules {
+            allow: ["bash".into()].into(),
+            ..Default::default()
+        });
+        g.revoke_tool_for_session("bash");
+        assert!(matches!(
+            g.decide("bash", None, false, CallRisk::RequiresApproval, ""),
             Decision::Allow
         ));
     }
@@ -962,6 +987,30 @@ mod tests {
         );
     }
     #[test]
+    fn action_rules_restrict_session_grants_and_children() {
+        let mut gate = gate("default");
+        gate.merge_rules(PermissionRules {
+            deny: ["computer:launch".into()].into(),
+            ask: ["computer:type".into()].into(),
+            ..Default::default()
+        });
+        gate.allow_tool_for_session("computer");
+        assert!(matches!(
+            gate.escalate("computer", "launch", Decision::Allow, ""),
+            Decision::Deny { .. }
+        ));
+        assert!(matches!(
+            gate.escalate("computer", "type", Decision::Allow, ""),
+            Decision::Ask { .. }
+        ));
+        let child = PermissionGate::child_of(&gate, false);
+        assert!(matches!(
+            child.escalate("computer", "type", Decision::Allow, ""),
+            Decision::Deny { .. }
+        ));
+    }
+
+    #[test]
     fn revoking_a_tool_also_revokes_the_policys_related_grants() {
         let mut g = guarded_gate("auto");
         g.allow_tool_for_session("guarded");
@@ -979,7 +1028,7 @@ mod tests {
             ),
             Decision::Ask { .. }
         ));
-        assert!(!g.rules.allow.contains("guarded:extra"));
+        assert!(!g.session_grants.contains("guarded:extra"));
         assert!(g.decide("bash", None, false, CallRisk::Normal, "") == Decision::Allow);
         // Nothing to revoke the second time → no spurious notice.
         assert!(!g.revoke_grants("guarded"));
