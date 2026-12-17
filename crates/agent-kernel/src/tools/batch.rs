@@ -1,7 +1,8 @@
 //! `batch_execute` — parallel execution for independent read-only calls.
 //!
 //! Eligibility is by `ToolSpec::class`, not by name: only `Observation` tools
-//! qualify (`readonly` alone is not enough), and network items are capped lower
+//! qualify by default. Hosts can opt in to reviewed process queries only.
+//! Network items are capped lower
 //! than local ones. Results keep input order, per-item failures are reported
 //! rather than fatal, and cancellation is batch-scoped so tools that poll
 //! `ctx.cancel` actually abort. Every inner call is authorized and audited by
@@ -387,7 +388,7 @@ pub fn spec_with(profile: BatchProfile) -> ToolSpec {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "tool": {"type": "string", "description": "Name of an available observation tool."},
+                                "tool": {"type": "string", "description": "Name of an available observation tool or an explicitly supported read-only query."},
                                 "args": {"type": "object", "description": "Arguments as for a direct call to this tool.", "additionalProperties": true}
                             },
                             "required": ["tool", "args"],
@@ -409,7 +410,22 @@ pub fn spec_with(profile: BatchProfile) -> ToolSpec {
     }
 }
 
-/// Batch eligibility — class is the whole story; no name lists.
+/// Optional host policy for process queries and their arguments. This is not an
+/// authorization: normal role, review, readonly risk and policy checks still run.
+pub struct BatchProcessPolicy(pub fn(&str, &Args) -> bool);
+
+pub(crate) fn process_query(ctx: &ToolCtx, spec: &ToolSpec, args: &Args) -> bool {
+    spec.class == ToolClass::Process
+        && !spec.staged
+        && !spec.network
+        && spec.review.is_some()
+        && ctx
+            .ext
+            .get::<BatchProcessPolicy>()
+            .is_some_and(|policy| (policy.0)(spec.name, args))
+}
+
+/// Default eligibility without a host process policy.
 fn is_batchable(spec: &ToolSpec) -> bool {
     spec.class == ToolClass::Observation
 }
@@ -472,8 +488,8 @@ async fn exec(
                     format!("unknown tool `{}` — not in the active registry", call.tool)
                 }));
             }
-            Some(spec) if !is_batchable(&spec) => eligible_flags.push(Err(format!(
-                "`{}` is not batchable — only Observation tools run in a batch",
+            Some(spec) if !is_batchable(&spec) && !process_query(&ctx, &spec, &call.args) => eligible_flags.push(Err(format!(
+                "`{}` is not batchable with these arguments — only Observation tools and read-only queries accepted by the host policy can run here. Call this item separately if permitted. Do not repeat successful items",
                 call.tool
             ))),
             Some(spec) if spec.network => {
@@ -556,9 +572,12 @@ async fn exec(
                 }
             }
         });
-    let collected = futures::stream::iter(streams)
-        .buffered(MAX_BATCH_CONCURRENCY)
-        .collect::<Vec<ItemOut>>();
+    // Refill a slot whenever any item completes, even if the first read
+    // is slow. Only the final report needs to preserve submission order.
+    let collected = futures::stream::iter(streams.enumerate())
+        .map(|(index, job)| async move { (index, job.await) })
+        .buffer_unordered(MAX_BATCH_CONCURRENCY)
+        .collect::<Vec<_>>();
     tokio::pin!(collected);
     let watch = async {
         loop {
@@ -574,11 +593,13 @@ async fn exec(
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     };
-    let results = tokio::select! {
+    let mut results = tokio::select! {
         results = &mut collected => results,
         _ = watch => collected.await,
     };
 
+    results.sort_unstable_by_key(|(index, _)| *index);
+    let results: Vec<ItemOut> = results.into_iter().map(|(_, item)| item).collect();
     // Sectioned model-facing text — one block per call, order preserved,
     // aggregate bytes capped. Status + duration ride in every header.
     let ok = results

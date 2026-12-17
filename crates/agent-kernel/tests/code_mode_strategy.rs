@@ -161,6 +161,7 @@ impl CodeModeHandler for FakeHost {
             Some(!is_error),
         );
         CodeModeOutcome {
+            empty_program: false,
             model_result: self
                 .projection
                 .clone()
@@ -300,7 +301,8 @@ async fn control_uses_borrowed_host_gateway_and_only_projection_enters_history()
         .unwrap();
     assert!(!archived.arguments.contains("return params"));
     assert!(!archived.arguments.contains("attempts"));
-    assert!(CodeModeRequest::parse(&archived.arguments).is_ok());
+    assert_eq!(archived.arguments, "{}");
+    assert!(CodeModeRequest::parse(&archived.arguments).is_err());
     let names = h.provider.tool_names.lock().unwrap()[0].clone();
     assert_eq!(names, ["code_mode"], "{names:?}");
     assert!(h.history.iter().all(|message| !message
@@ -831,4 +833,108 @@ async fn script_and_direct_calls_share_a_turn_and_archive_only_the_projection() 
         .iter()
         .flat_map(|m| m.tool_calls.iter().flatten())
         .any(|c| c.arguments.contains("private source")));
+}
+
+#[test]
+fn empty_programs_are_rejected_without_matching_literals_or_real_scripts() {
+    for code in [
+        "",
+        " ; // hello",
+        "/* archived program */",
+        "/* a */ ; // b\n /* c */",
+    ] {
+        for result in [
+            CodeModeRequest::parse_script(&json!({"code":code}).to_string()),
+            CodeModeRequest::parse(&json!({"code":code,"params":null}).to_string()),
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.contains("fresh executable"));
+            assert!(!error.contains("archived program"));
+        }
+    }
+    for code in [
+        "/* archived program */ return 0",
+        "// hello\rtext(false)",
+        "return '/* archived program */'",
+    ] {
+        assert!(CodeModeRequest::parse_script(&json!({"code":code}).to_string()).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn empty_scripts_suspend_only_the_script_tool_until_next_turn() {
+    let empty = || call(0, "codemode", r#"{"code":"/* archived program */"}"#);
+    let valid = || call(1, "codemode", r#"{"code":"return 42"}"#);
+    let mut h = Harness::new(
+        FakeHost::default(),
+        vec![
+            vec![empty()],
+            vec![valid()],
+            vec![empty()],
+            vec![call(0, "codemode", "{}"), valid()],
+            vec![call(0, "probe", "{}")],
+        ],
+    );
+    h.engine.set_strategy(EngineStrategy::ReAct);
+    h.engine.enable_script_tool(true);
+    h.run().await.unwrap();
+    assert_eq!(h.host.requests.lock().unwrap().len(), 1);
+    assert_eq!(h.capabilities.load(Ordering::Relaxed), 1);
+    assert!(h.history.iter().all(|m| !m
+        .content
+        .as_deref()
+        .unwrap_or("")
+        .contains("archived program")));
+    h.provider.push_script(vec![valid(), done()]);
+    h.provider.script_text("done");
+    h.run().await.unwrap();
+    assert_eq!(h.host.requests.lock().unwrap().len(), 2);
+    let names = h.provider.tool_names.lock().unwrap();
+    let has_script = |i: usize| names[i].iter().any(|n| n == "codemode");
+    assert!(has_script(3));
+    assert!(!has_script(4));
+    assert!(names[4].iter().any(|n| n == "probe"));
+    assert!(has_script(6));
+}
+
+#[tokio::test]
+async fn replay_redacts_live_and_legacy_calls_and_preserves_signatures() {
+    let state = |code: &str| {
+        agent_llm_core::ProviderState {
+        origin: "test".into(), model: "m".into(),
+        data: json!({"output":[{"name":"codemode","arguments":json!({"code":code}).to_string(),"signature":"signed"}]}).to_string(),
+    }
+    };
+    let mut h = Harness::new(
+        FakeHost::default(),
+        vec![vec![
+            call(0, "codemode", r#"{"code":"return 'private'"}"#),
+            StreamChunk::ProviderState(state("return 'private'")),
+        ]],
+    );
+    h.engine.set_strategy(EngineStrategy::ReAct);
+    h.engine.enable_script_tool(true);
+    h.run().await.unwrap();
+    let row = h
+        .history
+        .iter_mut()
+        .find(|m| m.provider_state.is_some())
+        .unwrap();
+    let check = |row: &ChatMessage| {
+        assert_eq!(row.tool_calls.as_ref().unwrap()[0].arguments, "{}");
+        let data: Value = serde_json::from_str(&row.provider_state.as_ref().unwrap().data).unwrap();
+        assert_eq!(data["output"][0]["arguments"], "{}");
+        assert_eq!(data["output"][0]["signature"], "signed");
+    };
+    check(row);
+    row.tool_calls.as_mut().unwrap()[0].arguments = r#"{"code":"/* archived program */"}"#.into();
+    row.provider_state = Some(state("/* archived program */"));
+    h.provider.script_text("again");
+    h.run().await.unwrap();
+    check(
+        h.history
+            .iter()
+            .find(|m| m.provider_state.is_some())
+            .unwrap(),
+    );
 }

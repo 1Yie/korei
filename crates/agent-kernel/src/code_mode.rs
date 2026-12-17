@@ -11,15 +11,60 @@ use crate::{
 
 pub const SCRIPT_TOOL_NAME: &str = "codemode";
 pub const CONTROL_TOOL_NAME: &str = "code_mode";
-/// Keep a valid protocol envelope for replay. Only the live request and the
-/// host's execution artifacts should carry executable source or input data.
-pub fn history_call(mut call: ToolCall) -> ToolCall {
-    if call.name == SCRIPT_TOOL_NAME {
-        call.arguments = r#"{"code":"/* archived program */"}"#.into();
-    } else if call.name == CONTROL_TOOL_NAME {
-        call.arguments = r#"{"code":"/* archived program */","params":null}"#.into();
+// Preserve the protocol pair without teaching the model a runnable dummy program.
+const OMITTED_ARGUMENTS: &str = "{}";
+
+fn redact_call(call: &mut ToolCall) {
+    if matches!(call.name.as_str(), SCRIPT_TOOL_NAME | CONTROL_TOOL_NAME)
+        && call.arguments != OMITTED_ARGUMENTS
+    {
+        call.arguments = OMITTED_ARGUMENTS.into();
     }
+}
+
+pub fn history_call(mut call: ToolCall) -> ToolCall {
+    redact_call(&mut call);
     call
+}
+
+/// Normalize both live and legacy history before routing or provider replay.
+pub fn archive_message(message: &mut agent_llm_core::ChatMessage) {
+    for call in message.tool_calls.iter_mut().flatten() {
+        redact_call(call);
+    }
+    if let Some(state) = message.provider_state.as_mut() {
+        archive_replay(state);
+    }
+}
+
+// Responses output items and Gemini signed calls mirror the tool arguments.
+pub fn archive_replay(state: &mut agent_llm_core::ProviderState) {
+    if !state.data.contains(CONTROL_TOOL_NAME) && !state.data.contains(SCRIPT_TOOL_NAME) {
+        return;
+    }
+    let Ok(mut data) = serde_json::from_str::<Value>(&state.data) else {
+        return;
+    };
+    let items = if data.is_array() {
+        data.as_array_mut()
+    } else {
+        data.get_mut("output").and_then(Value::as_array_mut)
+    };
+    let mut changed = false;
+    for item in items.into_iter().flatten() {
+        if matches!(
+            item["name"].as_str(),
+            Some(CONTROL_TOOL_NAME | SCRIPT_TOOL_NAME)
+        ) && item.get("arguments").is_some()
+            && item["arguments"] != OMITTED_ARGUMENTS
+        {
+            item["arguments"] = Value::String(OMITTED_ARGUMENTS.into());
+            changed = true;
+        }
+    }
+    if changed {
+        state.data = data.to_string();
+    }
 }
 
 pub const MAX_MODEL_RESULT_BYTES: usize = 16 * 1024;
@@ -47,19 +92,68 @@ pub struct CodeModeRequest {
     pub expected_effect: String,
 }
 
+const EMPTY_PROGRAM: &str = "Previous program inputs are omitted. Supply fresh executable JavaScript in code. Return a result or use a direct tool if available.";
+
+// Scan only leading trivia. Never strip strings, regex literals or inline comments.
+fn has_program(mut source: &str) -> bool {
+    loop {
+        source =
+            source.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ';' | '\u{feff}'));
+        if let Some(rest) = source.strip_prefix("//") {
+            source =
+                rest.trim_start_matches(|c| !matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}'));
+        } else if let Some(rest) = source.strip_prefix("/*") {
+            let Some((_, tail)) = rest.split_once("*/") else {
+                return true;
+            }; // VM syntax error
+            source = tail;
+        } else {
+            return !source.is_empty();
+        }
+    }
+}
+
+pub(crate) enum ProgramError {
+    Empty,
+    Invalid(String),
+}
+
+impl ProgramError {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::Empty => EMPTY_PROGRAM.into(),
+            Self::Invalid(error) => error,
+        }
+    }
+}
+
 impl CodeModeRequest {
     pub fn parse_script(arguments: &str) -> Result<Self, String> {
-        let value = crate::schema::parse_arguments(arguments).map_err(String::from)?;
-        crate::schema::validate(&script_schema()["function"]["parameters"], &value)
-            .map_err(String::from)?;
-        serde_json::from_value(value).map_err(|error| error.to_string())
+        Self::parse_program(arguments, true).map_err(ProgramError::message)
     }
 
     pub fn parse(arguments: &str) -> Result<Self, String> {
-        let value = crate::schema::parse_arguments(arguments).map_err(String::from)?;
-        crate::schema::validate(&control_schema()["function"]["parameters"], &value)
-            .map_err(String::from)?;
-        serde_json::from_value(value).map_err(|error| error.to_string())
+        Self::parse_program(arguments, false).map_err(ProgramError::message)
+    }
+
+    pub(crate) fn parse_program(arguments: &str, script: bool) -> Result<Self, ProgramError> {
+        let value = crate::schema::parse_arguments(arguments)
+            .map_err(|e| ProgramError::Invalid(e.into()))?;
+        if value.as_object().is_some_and(Map::is_empty)
+            || value["code"]
+                .as_str()
+                .is_some_and(|code| !has_program(code))
+        {
+            return Err(ProgramError::Empty);
+        }
+        let schema = if script {
+            script_schema()
+        } else {
+            control_schema()
+        };
+        crate::schema::validate(&schema["function"]["parameters"], &value)
+            .map_err(|e| ProgramError::Invalid(e.into()))?;
+        serde_json::from_value(value).map_err(|e| ProgramError::Invalid(e.to_string()))
     }
 }
 
@@ -71,7 +165,7 @@ pub fn script_schema() -> Value {
             "description": "Run JavaScript to combine tool calls, parallelize independent reads, or filter large results. Direct tools remain available. Use await tools.<name>({ ... }) with the same arguments and permissions. Calls affect the real workspace even if the script fails. Await all work. Waiting for tools pauses the script budget. Tool and parent timeouts still apply. Emit selected text with text(value), console or return. Use image(result) for a single image or a group, image(result.images[0]) to select from a group, and result.note for its description. Emit at most 16 images. Discover the current role's tools with ALL_TOOLS, await api(name), await searchTools(query) or await describeTool(name). store(key, value) and load(key) share small JSON values across successful scripts in this session. exit() ends early. No Node APIs, filesystem or network globals.",
             "parameters": {
                 "type": "object",
-                "properties": {"code": {"type":"string","minLength":1,"description":"JavaScript async function body, without fences."}},
+                "properties": {"code": {"type":"string","minLength":1,"description":"Prior inputs are omitted from history. Supply a fresh executable JavaScript async function body, without fences."}},
                 "required": ["code"],
                 "additionalProperties": false
             }
@@ -135,6 +229,8 @@ pub struct CodeModeContext<'turn> {
 
 /// Only this explicit model projection reaches outer history and tool events.
 pub struct CodeModeOutcome {
+    /// Trusted execution signal, never inferred from guest-controlled output.
+    pub empty_program: bool,
     pub model_result: String,
     pub is_error: bool,
     /// Actual gateway attempts, including failed attempts; never a guest count.
@@ -147,6 +243,7 @@ pub struct CodeModeOutcome {
 impl CodeModeOutcome {
     pub(crate) fn rejected(message: impl Into<String>) -> Self {
         Self {
+            empty_program: false,
             model_result: message.into(),
             is_error: true,
             attempted_calls: 0,

@@ -217,6 +217,8 @@ pub enum UiEvent {
     /// `ToolDecision` so a stale verdict can't land on a different pending
     /// approval (P1-a).
     ApprovalRequested {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
         request_id: u64,
         tool_name: String,
         diff: String,

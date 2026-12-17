@@ -902,6 +902,7 @@ impl CodeModeHandler for ScopedChildCodeMode {
         }
         self.finished.fetch_add(1, Ordering::SeqCst);
         CodeModeOutcome {
+            empty_program: false,
             model_result: "child gateway checked".into(),
             is_error: wait,
             attempted_calls: usize::from(read.attempted) + usize::from(second.attempted),
@@ -3063,7 +3064,7 @@ async fn batch_inner_schema_hook_review_policy_and_audit_cannot_be_bypassed() {
             } = event
             {
                 if call_id != "outer" {
-                    assert_eq!(parent.as_deref(), Some("batch_execute"));
+                    assert_eq!(parent.as_deref(), Some("outer"));
                 }
                 *terminals.entry(call_id).or_insert(0) += 1;
             }
@@ -3394,4 +3395,39 @@ async fn expired_deadlines_never_dispatch() {
     assert!(outcome.content.contains("deadline"));
     assert_eq!(runs.load(Ordering::SeqCst), 0);
     assert_eq!(terminals(&mut rx), 1);
+}
+
+#[tokio::test]
+async fn slow_first_batch_item_does_not_block_fifth_and_report_is_ordered() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut probe = tool("probe", true, Arc::new(AtomicUsize::new(0)));
+    probe.exec = Arc::new(move |args, _| {
+        let release = release.clone();
+        async move {
+            let index = args["value"].as_u64().unwrap();
+            if index == 0 {
+                release.notified().await;
+            }
+            if index == 4 {
+                release.notify_one();
+            }
+            Ok(ToolResult::text(format!("item-{index}")))
+        }
+        .boxed()
+    });
+    let (mut engine, io, _rx) = harness(vec![agent_kernel::tools::batch::spec(), probe]);
+    let turn = engine.begin_invocation_turn();
+    let calls = (0..5)
+        .map(|value| json!({"tool":"probe","args":{"value":value}}))
+        .collect::<Vec<_>>();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        engine
+            .invocation_gateway(&io, &turn, None)
+            .invoke(batch_request(json!(calls))),
+    )
+    .await
+    .unwrap();
+    assert!(result.content.contains("5 ok"), "{}", result.content);
+    assert!(result.content.find("item-0").unwrap() < result.content.find("item-4").unwrap());
 }

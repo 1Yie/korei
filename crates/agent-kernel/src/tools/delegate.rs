@@ -1985,11 +1985,12 @@ fn spawn_forwarder(
                     name,
                     args_preview,
                     call_id,
+                    parent,
                     ..
                 } => UiEvent::ToolCallQueued {
                     name,
                     args_preview,
-                    parent: Some(tag.clone()),
+                    parent: parent.or_else(|| Some(tag.clone())),
                     call_id,
                     child_id: Some(child_id),
                 },
@@ -1997,11 +1998,12 @@ fn spawn_forwarder(
                     name,
                     args_preview,
                     call_id,
+                    parent,
                     ..
                 } => UiEvent::ToolCallStarted {
                     name,
                     args_preview,
-                    parent: Some(tag.clone()),
+                    parent: parent.or_else(|| Some(tag.clone())),
                     call_id,
                     child_id: Some(child_id),
                 },
@@ -2011,6 +2013,7 @@ fn spawn_forwarder(
                     ok,
                     content,
                     ui_type,
+                    parent,
                     ..
                 } => UiEvent::ToolCallFinished {
                     call_id,
@@ -2018,7 +2021,7 @@ fn spawn_forwarder(
                     ok,
                     content,
                     ui_type,
-                    parent: Some(tag.clone()),
+                    parent: parent.or_else(|| Some(tag.clone())),
                     child_id: Some(child_id),
                 },
                 UiEvent::StreamAttempt { id, replaces, .. } => UiEvent::StreamAttempt {
@@ -2046,6 +2049,7 @@ fn spawn_forwarder(
                 // who is reading this stream. It keeps its own `child_id` so
                 // the click lands on the child's engine, not the parent's.
                 UiEvent::ApprovalRequested {
+                    call_id,
                     request_id,
                     tool_name,
                     diff,
@@ -2053,6 +2057,7 @@ fn spawn_forwarder(
                     actions,
                     ..
                 } => UiEvent::ApprovalRequested {
+                    call_id,
                     request_id,
                     tool_name,
                     diff,
@@ -2668,6 +2673,7 @@ mod tests {
         .expect("a parent sink means a forwarder runs");
 
         let _ = child_sink.send(UiEvent::ApprovalRequested {
+            call_id: None,
             request_id: 42,
             tool_name: "bash".into(),
             diff: "rm -rf build".into(),
@@ -2698,6 +2704,7 @@ mod tests {
         let slot: ApprovalSlot = Arc::new(std::sync::Mutex::new(None));
         let owner = ChildOwner::new();
         let event = UiEvent::ApprovalRequested {
+            call_id: None,
             request_id: 9_000_042,
             child_id: Some(7),
             tool_name: "write".into(),

@@ -220,6 +220,9 @@ async fn parallel_same_named_batch_calls_keep_distinct_result_identities() {
     let mut finished = 0;
     for event in events {
         match event {
+            UiEvent::ToolCallStarted {
+                name, args_preview, ..
+            } if name == "batch_execute" => assert_eq!(args_preview, "2 calls"),
             UiEvent::ToolCallFinished {
                 name,
                 ok,
@@ -233,10 +236,10 @@ async fn parallel_same_named_batch_calls_keep_distinct_result_identities() {
                 args_preview,
                 parent: Some(parent),
                 ..
-            } if name == "probe" && parent == "batch_execute" => {
+            } if name == "probe" && matches!(parent.as_str(), "batch_0" | "batch_1") => {
                 assert!(!call_id.is_empty());
                 assert!(seen.insert(call_id.clone()));
-                assert!(pending.insert(call_id, args_preview).is_none());
+                assert!(pending.insert(call_id, (parent, args_preview)).is_none());
                 started += 1;
             }
             UiEvent::ToolCallFinished {
@@ -246,9 +249,9 @@ async fn parallel_same_named_batch_calls_keep_distinct_result_identities() {
                 ok,
                 parent: Some(parent),
                 ..
-            } if name == "probe" && parent == "batch_execute" => {
+            } if name == "probe" && matches!(parent.as_str(), "batch_0" | "batch_1") => {
                 assert!(ok, "{content}");
-                assert_eq!(pending.remove(&call_id), Some(content));
+                assert_eq!(pending.remove(&call_id), Some((parent, content)));
                 finished += 1;
             }
             _ => {}
@@ -256,4 +259,46 @@ async fn parallel_same_named_batch_calls_keep_distinct_result_identities() {
     }
     assert_eq!((started, finished), (4, 4));
     assert!(pending.is_empty());
+}
+
+#[tokio::test]
+async fn local_observations_overlap_but_a_write_is_a_barrier() {
+    let probe = |slot, id: &str, ms| StreamChunk::ToolCallDelta {
+        slot,
+        id: Some(id.into()),
+        name: Some("probe".into()),
+        args_delta: serde_json::json!({"path":id,"delay_ms":ms}).to_string(),
+    };
+    let events = run(vec![
+        vec![
+            probe(0, "slow", 50),
+            probe(1, "fast", 0),
+            todo_call(2, "write", "edit"),
+            probe(3, "after", 0),
+            done(),
+        ],
+        vec![StreamChunk::ContentDelta("ok".into()), done()],
+    ])
+    .await;
+    let order: Vec<_> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            UiEvent::ToolCallStarted { call_id, .. } => Some((call_id.as_str(), false)),
+            UiEvent::ToolCallFinished { call_id, .. } => Some((call_id.as_str(), true)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("slow", false),
+            ("fast", false),
+            ("fast", true),
+            ("slow", true),
+            ("write", false),
+            ("write", true),
+            ("after", false),
+            ("after", true)
+        ]
+    );
 }

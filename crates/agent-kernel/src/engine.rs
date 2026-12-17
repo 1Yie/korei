@@ -125,6 +125,9 @@ pub(crate) fn next_request_id() -> u64 {
 /// (path/command/pattern/…), else its first non-empty string argument. Full
 /// text up to 4 KiB, so a long command stays readable in the tooltip.
 fn args_preview_of(args: &serde_json::Value) -> String {
+    if let Some(calls) = args.get("calls").and_then(|v| v.as_array()) {
+        return format!("{} calls", calls.len());
+    }
     let clip = |s: &str| -> String {
         let s = s.trim();
         if s.chars().count() > 4096 {
@@ -996,6 +999,11 @@ impl Engine {
         let mut usage = None;
         let mut tool_calls_run = 0usize;
         let mut tool_rounds = 0usize;
+        const EMPTY_SCRIPT_LIMIT: usize = 2;
+        let mut empty_scripts = 0usize;
+        for message in history.iter_mut() {
+            crate::code_mode::archive_message(message);
+        }
         let mut force_no_tools = false;
         // Optional bound — unlimited unless a caller asked for one. Round-trip
         // count is a poor proxy for a runaway; see `set_max_tool_rounds`.
@@ -1042,7 +1050,13 @@ impl Engine {
                 history.push(steer_msg);
             }
 
-            let schema = self.request_tools_schema();
+            let mut schema = self.request_tools_schema();
+            let script_suspended = empty_scripts >= EMPTY_SCRIPT_LIMIT;
+            if script_suspended {
+                if let Some(items) = schema.as_array_mut() {
+                    items.retain(|t| t["function"]["name"] != SCRIPT_TOOL_NAME);
+                }
+            }
             let tools = (!force_no_tools).then_some(&schema);
             let route = if self.round_router.is_some() {
                 if let Some(journal) = self.ctx.ext.get::<crate::tools::delegate::ChildJournal>() {
@@ -1292,7 +1306,9 @@ impl Engine {
                             }
                             StreamChunk::ProviderState(state) => {
                                 // Adapter-owned replay data is not UI output.
-                                round_provider_state = Some(state.clone());
+                                let mut replay = state.clone();
+                                crate::code_mode::archive_replay(&mut replay);
+                                round_provider_state = Some(replay);
                             }
                             StreamChunk::Keepalive => {}
                             StreamChunk::Error(e) => {
@@ -1576,9 +1592,7 @@ impl Engine {
             }
             tool_rounds += 1;
 
-            // Announce the whole round before dispatching it: the calls run one
-            // at a time, so without this the stream stands still until each
-            // call's turn comes.
+            // Announce the whole round before dispatch, in provider order.
             for call in calls.iter() {
                 let code_mode_call =
                     matches!(call.name.as_str(), CONTROL_TOOL_NAME | SCRIPT_TOOL_NAME);
@@ -1603,7 +1617,15 @@ impl Engine {
 
             let mut code_mode_stop = None;
             let mut host_stop = None;
+            // A provider ignoring the reduced schema must not loop forever.
+            if script_suspended && calls.iter().all(|call| call.name == SCRIPT_TOOL_NAME) {
+                host_stop = Some("模型在连续空执行后仍请求已停用的 Code Mode，本轮已停止。");
+            }
+            let mut next_call = 0;
             for (call_idx, call) in calls.iter().enumerate() {
+                if call_idx < next_call {
+                    continue;
+                }
                 // Pair each queued call with a result even if its plan has been superseded.
                 let skip = if route.is_some() && self.input_pending(io) {
                     Some("superseded by new input before execution".to_owned())
@@ -1642,6 +1664,11 @@ impl Engine {
                         Some("cancelled before dispatch".to_string())
                     } else if force_no_tools || remaining == 0 {
                         Some("parent tool budget exhausted".to_string())
+                    } else if call.name == SCRIPT_TOOL_NAME && empty_scripts >= EMPTY_SCRIPT_LIMIT {
+                        Some(
+                            "Repeated empty scripts. Use direct tools for the rest of this turn."
+                                .into(),
+                        )
                     } else {
                         None
                     };
@@ -1649,6 +1676,13 @@ impl Engine {
                     let (outcome, images) = self
                         .execute_code_mode_control(io, &invocation_turn, call, remaining, rejection)
                         .await;
+                    if call.name == SCRIPT_TOOL_NAME && empty_scripts < EMPTY_SCRIPT_LIMIT {
+                        if outcome.empty_program {
+                            empty_scripts += 1;
+                        } else {
+                            empty_scripts = 0;
+                        }
+                    }
                     if outcome.attempted_calls > remaining {
                         code_mode_stop = Some("host exceeded the parent tool budget".to_string());
                         force_no_tools = true;
@@ -1709,41 +1743,70 @@ impl Engine {
                     }
                     continue;
                 }
-                let mut request = invocation::InvocationRequest::new(call.clone());
-                if skip.is_some() {
-                    request.rejection = skip;
-                } else if self.strategy == EngineStrategy::CodeMode {
-                    request.rejection =
-                        Some("Code Mode accepts only the code_mode control entry".into());
-                }
-                let outcome = self
-                    .invocation_gateway(io, &invocation_turn, None)
-                    .invoke_queued(request)
-                    .await;
-                tool_calls_run += usize::from(outcome.attempted);
-                if outcome.denied {
-                    self.denials_this_turn.push(call.name.clone());
-                }
-                let cancelled = outcome.status == invocation::InvocationStatus::Cancelled;
-                let message = if outcome.ok() {
-                    ChatMessage::tool_result(call.id.clone(), outcome.content)
+                // A non-observation is a barrier. Re-check class and readonly
+                // in the gateway after hooks, including for a rewritten call.
+                let count = if skip.is_none() && self.strategy == EngineStrategy::ReAct {
+                    let registry = self.active_registry();
+                    calls[call_idx..]
+                        .iter()
+                        .take(4)
+                        .take_while(|c| {
+                            registry.spec(&c.name).is_some_and(|spec| {
+                                spec.class == crate::tools::registry::ToolClass::Observation
+                                    && spec.readonly
+                                    && !spec.staged
+                                    && !spec.network
+                                    && spec.review.is_none()
+                            })
+                        })
+                        .count()
+                        .max(1)
                 } else {
-                    ChatMessage::tool_result_err(call.id.clone(), outcome.content)
+                    1
                 };
-                let message =
-                    if outcome.images.is_empty() || (!self.routing() && !self.supports_images()) {
+                next_call = call_idx + count;
+                let group = &calls[call_idx..next_call];
+                let gateway = self.invocation_gateway(io, &invocation_turn, None);
+                let outcomes = futures::future::join_all(group.iter().map(|call| {
+                    let mut request = invocation::InvocationRequest::new(call.clone());
+                    request.observation_only = count > 1;
+                    request.rejection = skip.clone().or_else(|| {
+                        (self.strategy == EngineStrategy::CodeMode)
+                            .then(|| "Code Mode accepts only the code_mode control entry".into())
+                    });
+                    gateway.invoke_queued(request)
+                }))
+                .await;
+                // Drain the entire started group before cancelling unstarted
+                // siblings. Every call gets exactly one terminal event/result.
+                let mut cancelled = false;
+                for (call, outcome) in group.iter().zip(outcomes) {
+                    tool_calls_run += usize::from(outcome.attempted);
+                    if outcome.denied {
+                        self.denials_this_turn.push(call.name.clone());
+                    }
+                    cancelled |= outcome.status == invocation::InvocationStatus::Cancelled;
+                    let message = if outcome.ok() {
+                        ChatMessage::tool_result(call.id.clone(), outcome.content)
+                    } else {
+                        ChatMessage::tool_result_err(call.id.clone(), outcome.content)
+                    };
+                    let message = if outcome.images.is_empty()
+                        || (!self.routing() && !self.supports_images())
+                    {
                         message
                     } else {
                         message.tool_result_with_images(outcome.images)
                     };
-                history.push(message.with_duration_ms(Some(outcome.audit.duration_ms)));
+                    history.push(message.with_duration_ms(Some(outcome.audit.duration_ms)));
+                }
                 if cancelled {
                     return self
                         .abort_cancelled(
                             io,
                             history,
                             &calls,
-                            call_idx + 1,
+                            next_call,
                             "cancelled before dispatch",
                         )
                         .await;
@@ -1878,13 +1941,11 @@ impl Engine {
         let mut outcome = if let Some(reason) = rejection {
             CodeModeOutcome::rejected(reason)
         } else {
-            let parse = if call.name == SCRIPT_TOOL_NAME {
-                CodeModeRequest::parse_script
-            } else {
-                CodeModeRequest::parse
-            };
-            match parse(&call.arguments) {
-                Err(error) => CodeModeOutcome::rejected(error),
+            match CodeModeRequest::parse_program(&call.arguments, call.name == SCRIPT_TOOL_NAME) {
+                Err(error) => CodeModeOutcome {
+                    empty_program: matches!(error, crate::code_mode::ProgramError::Empty),
+                    ..CodeModeOutcome::rejected(error.message())
+                },
                 Ok(request) => match &self.code_mode_handler {
                     None => CodeModeOutcome::rejected("Code Mode host handler is unavailable"),
                     Some(handler) => {
@@ -2257,6 +2318,7 @@ impl Engine {
             self.set_state(io, state).await;
         }
         let event = UiEvent::ApprovalRequested {
+            call_id: Some(call.id.clone()),
             request_id,
             tool_name: call.name.clone(),
             diff,

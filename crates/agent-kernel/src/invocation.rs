@@ -690,6 +690,25 @@ impl<'turn> InvocationGateway<'turn> {
         })
     }
 
+    // Parallel batches share a tool name, but not a UI parent row.
+    fn ui_parent(&self, metadata: &InvocationMetadata) -> Option<String> {
+        if self.parent.as_deref() == Some("batch_execute") {
+            if let Some(id) = &metadata.parent_call_id {
+                return Some(id.clone());
+            }
+        }
+        self.parent.clone()
+    }
+
+    fn nested_allowed(&self, tool: &ResolvedTool, args: &Value) -> bool {
+        !tool.staged()
+            && (tool.class() == Some(ToolClass::Observation)
+                || (self.parent.as_deref() == Some("batch_execute")
+                    && tool.builtin().is_some_and(|spec| {
+                        crate::tools::batch::process_query(self.ctx(), spec, args)
+                    })))
+    }
+
     pub fn invoke(&self, request: InvocationRequest) -> BoxFuture<'_, InvocationOutcome> {
         async move {
             let args =
@@ -698,7 +717,7 @@ impl<'turn> InvocationGateway<'turn> {
                 name: request.call.name.clone(),
                 args_preview: args_preview_of(&args),
                 call_id: request.call.id.clone(),
-                parent: self.parent.clone(),
+                parent: self.ui_parent(&request.metadata),
                 child_id: None,
             });
             self.invoke_queued(request).await
@@ -729,7 +748,7 @@ impl<'turn> InvocationGateway<'turn> {
             let mut terminal = TerminalGuard {
                 ui: self.io.ui_tx.clone(),
                 call: request.call.clone(),
-                parent: self.parent.clone(),
+                parent: self.ui_parent(&request.metadata),
                 finished: self.native.is_some(),
             };
             let started = Instant::now();
@@ -899,7 +918,7 @@ impl<'turn> InvocationGateway<'turn> {
                         clipped(&outcome.content, MAX_AUDIT_RESULT_BYTES)
                     },
                     ui_type: outcome.ui_type.clone(),
-                    parent: self.parent.clone(),
+                    parent: self.ui_parent(&request.metadata),
                     child_id: None,
                 });
             }
@@ -1387,7 +1406,7 @@ impl<'turn> InvocationGateway<'turn> {
                 name: original.name.clone(),
                 args_preview: args_preview_of(&args),
                 call_id: original.id.clone(),
-                parent: self.parent.clone(),
+                parent: self.ui_parent(&outcome.audit.metadata),
                 child_id: None,
             });
         }
@@ -1397,8 +1416,7 @@ impl<'turn> InvocationGateway<'turn> {
             outcome.denied = true;
             return Err("tool is outside the active role's permissions".into());
         }
-        if observation_only && (initial.class() != Some(ToolClass::Observation) || initial.staged())
-        {
+        if observation_only && !self.nested_allowed(&initial, &args) {
             outcome.status = InvocationStatus::Denied;
             return Err("nested calls require a non-staged Observation tool".into());
         }
@@ -1440,9 +1458,7 @@ impl<'turn> InvocationGateway<'turn> {
             outcome.denied = true;
             return Err("rewritten tool is outside the active role's permissions".into());
         }
-        if observation_only
-            && (resolved.class() != Some(ToolClass::Observation) || resolved.staged())
-        {
+        if observation_only && !self.nested_allowed(&resolved, &args) {
             outcome.status = InvocationStatus::Denied;
             return Err("nested calls require a non-staged Observation tool".into());
         }
@@ -1465,7 +1481,10 @@ impl<'turn> InvocationGateway<'turn> {
             ResolvedTool::Plugin { .. } => (CallRisk::Normal, None, None, None),
         };
         let readonly = resolved.readonly() || risk == CallRisk::Readonly;
-        if observation_only && !readonly {
+        if observation_only
+            && (!readonly
+                || (resolved.class() == Some(ToolClass::Process) && risk != CallRisk::Readonly))
+        {
             outcome.status = InvocationStatus::Denied;
             return Err("nested Observation tool must be readonly".into());
         }
@@ -1583,13 +1602,17 @@ impl<'turn> InvocationGateway<'turn> {
         }
         outcome.audit.authorized_call = Some(call.clone());
         outcome.dispatched = true;
-        self.set_state(
-            AgentState::ExecutingTool {
-                tool_name: call.name.clone(),
-            },
-            outcome,
-        )
-        .await?;
+        // Another parallel read can be waiting for approval while this one
+        // starts. Do not replace that interaction's state with a progress event.
+        if let Ok(_slot) = self.turn.approval.try_lock() {
+            self.set_state(
+                AgentState::ExecutingTool {
+                    tool_name: call.name.clone(),
+                },
+                outcome,
+            )
+            .await?;
+        }
         let mut result = if let Some(result) = staged {
             result
         } else {
@@ -1714,6 +1737,7 @@ impl<'turn> InvocationGateway<'turn> {
                 .await?;
                 let actions = Vec::new();
                 let event = UiEvent::ApprovalRequested {
+                    call_id: Some(call.id.clone()),
                     request_id,
                     tool_name: call.name.clone(),
                     diff: diff_summary,
