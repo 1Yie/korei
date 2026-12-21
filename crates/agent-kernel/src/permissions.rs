@@ -5,8 +5,9 @@
 //! | `default`           | ask for non-readonly tools; readonly auto-run         |
 //! | `acceptEdits`       | workspace mutations auto-approve; other writes ask   |
 //! | `auto`              | auto-approve what passes safety checks; escalate rest |
+//! | `readOnly`          | no mutations or process execution                    |
 //! | `dontAsk`           | only pre-approved tools + readonly calls             |
-//! | `bypassPermissions` | approve all except `deny` rules + destructive `ask`   |
+//! | `bypassPermissions` | auto-approve tool calls, preserving hard denials     |
 //!
 //! Precedence: `deny > ask > allow`, fed by CLI flags and `config.toml`. The
 //! gate is synchronous policy, not a channel: the engine calls `decide()` and on
@@ -17,12 +18,13 @@ use std::collections::HashSet;
 use crate::tools::registry::ToolClass;
 pub use agent_tool::CallRisk;
 
-/// The five modes — `from_str` accepts the labels the prompt/config use.
+/// The permission modes — `from_str` accepts the labels the prompt/config use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionMode {
     Default,
     AcceptEdits,
     Auto,
+    ReadOnly,
     DontAsk,
     Bypass,
 }
@@ -32,6 +34,7 @@ impl PermissionMode {
         match s {
             "acceptEdits" | "accept-edits" => Self::AcceptEdits,
             "auto" => Self::Auto,
+            "readOnly" | "read-only" => Self::ReadOnly,
             "dontAsk" | "dont-ask" => Self::DontAsk,
             "bypassPermissions" | "bypass" => Self::Bypass,
             _ => Self::Default,
@@ -45,6 +48,7 @@ impl PermissionMode {
             Self::Default => "default",
             Self::AcceptEdits => "acceptEdits",
             Self::Auto => "auto",
+            Self::ReadOnly => "readOnly",
             Self::DontAsk => "dontAsk",
             Self::Bypass => "bypassPermissions",
         }
@@ -57,8 +61,9 @@ impl PermissionMode {
             Self::Default => "默认",
             Self::AcceptEdits => "接受编辑",
             Self::Auto => "自动",
+            Self::ReadOnly => "只读",
             Self::DontAsk => "不询问",
-            Self::Bypass => "跳过权限",
+            Self::Bypass => "完全访问",
         }
     }
 }
@@ -81,8 +86,8 @@ pub enum Decision {
 /// All three hooks default to "no opinion", so a policy only states what makes
 /// its tool special.
 pub trait ToolPolicy: Send + Sync {
-    /// Ask by default, above the permission mode: even `auto` and `bypass` ask
-    /// until the session whitelist (or an explicit allow rule) grants it.
+    /// Ask even in `auto` until a session grant or allow rule applies.
+    /// Full access skips the prompt.
     /// `dontAsk` keeps its "no questions" contract and denies instead.
     fn ask_by_default(&self) -> bool {
         false
@@ -158,21 +163,12 @@ impl PermissionGate {
         }
     }
 
-    /// Gate for a delegated child: the parent's own mode and rules, so a child
-    /// is bounded exactly like the turn that spawned it instead of by a
-    /// separate policy nobody chose. Two differences, both deliberate:
-    ///
-    /// - The user's "本会话允许" clicks stay with the parent. They answered one
-    ///   task, and a child is a different one.
-    /// - `bypass` drops to `auto`. A child works unwatched; an unconditional
-    ///   yes is the one mode that must not travel with it.
-    ///
-    /// `can_ask` says whether an escalation can still reach the user: when it
-    /// can, a child pauses on a real card instead of denying.
+    /// Interactive children follow the selected mode without inheriting
+    /// temporary grants. Headless children retain their unattended ceiling.
     pub fn child_of(parent: &PermissionGate, can_ask: bool) -> Self {
         let rules = parent.rules.clone();
         Self {
-            mode: if parent.mode == PermissionMode::Bypass {
+            mode: if !can_ask && parent.mode == PermissionMode::Bypass {
                 PermissionMode::Auto
             } else {
                 parent.mode
@@ -193,7 +189,24 @@ impl PermissionGate {
     }
 
     pub(crate) fn can_ask(&self) -> bool {
-        self.mode != PermissionMode::DontAsk && !self.headless
+        !matches!(
+            self.mode,
+            PermissionMode::ReadOnly | PermissionMode::DontAsk
+        ) && !self.headless
+    }
+
+    /// Whether a directory-link prompt can be shown for an `OutOfScope` call.
+    /// `readOnly` still forbids mutation prompts and withdraws pending write
+    /// approvals via [`Self::can_ask`], but allows interactive read-only scope
+    /// links for read-only calls.
+    pub(crate) fn can_ask_scope(&self, readonly: bool) -> bool {
+        if self.headless || self.mode == PermissionMode::DontAsk {
+            return false;
+        }
+        if self.mode == PermissionMode::ReadOnly {
+            return readonly;
+        }
+        true
     }
 
     /// Merge repo-local rules (`.agent/config.toml` → deny/ask/allow lists).
@@ -203,10 +216,50 @@ impl PermissionGate {
         self.rules.allow.extend(rules.allow);
     }
 
-    /// Switch the permission mode in place, keeping the session's rules. A
-    /// mode change must not silently drop a "本会话允许" grant the user gave
-    /// (the overlay is still up and says the agent is allowed to drive).
+    pub(crate) fn approval_reason(
+        &self,
+        tool: &str,
+        action: Option<&str>,
+        risk: CallRisk,
+        fuzzy: bool,
+    ) -> &'static str {
+        if matches!(risk, CallRisk::Critical | CallRisk::RequiresApproval) {
+            match action {
+                Some("sensitive_edit") => return "sensitive_edit",
+                Some("destructive_edit") => return "destructive_edit",
+                Some("bulk_edit") => return "bulk_edit",
+                _ => {}
+            }
+        }
+        match risk {
+            CallRisk::Critical => "critical",
+            _ if fuzzy => "approximate_match",
+            CallRisk::Unknown => "unknown",
+            CallRisk::RequiresApproval => "risk",
+            _ if self.rules.ask.contains(tool)
+                || action.is_some_and(|a| self.rules.ask.contains(&format!("{tool}:{a}"))) =>
+            {
+                "rule"
+            }
+            _ if self.policies.contains_key(tool) => "tool_policy",
+            _ => "mode",
+        }
+    }
+
+    /// A narrower mode invalidates temporary grants. Never resurrect them
+    /// when the user relaxes the mode again.
     pub fn set_mode(&mut self, mode: PermissionMode) {
+        let rank = |mode| match mode {
+            PermissionMode::ReadOnly => 0,
+            PermissionMode::DontAsk => 1,
+            PermissionMode::Default => 2,
+            PermissionMode::AcceptEdits => 3,
+            PermissionMode::Auto => 4,
+            PermissionMode::Bypass => 5,
+        };
+        if rank(mode) < rank(self.mode) {
+            self.session_grants.clear();
+        }
         self.mode = mode;
     }
 
@@ -252,8 +305,9 @@ impl PermissionGate {
         if !matches!(decision, Decision::Allow) {
             return decision;
         }
-        let can_ask = self.mode != PermissionMode::DontAsk && !self.headless;
-        if self.rules.ask.contains(&scope) {
+        let full_access = self.mode == PermissionMode::Bypass;
+        let can_ask = self.can_ask();
+        if !full_access && self.rules.ask.contains(&scope) {
             return if can_ask {
                 Decision::Ask {
                     diff_summary: diff_summary.into(),
@@ -275,6 +329,7 @@ impl PermissionGate {
             .collect();
         let decision = policy.escalate(action, decision, &grants, can_ask, &diff_summary.into());
         match decision {
+            Decision::Ask { .. } if full_access => Decision::Allow,
             Decision::Ask { .. } if !can_ask => Decision::Deny {
                 reason: format!(
                     "`{tool_name}` requires human approval — unavailable in this context"
@@ -287,7 +342,9 @@ impl PermissionGate {
     /// Whitelist `tool_name` for the rest of this session. The grant lives on
     /// this gate, dies with the actor, and never changes persistent config.
     pub fn allow_tool_for_session(&mut self, tool_name: &str) {
-        self.session_grants.insert(tool_name.to_string());
+        if self.can_ask() {
+            self.session_grants.insert(tool_name.to_string());
+        }
     }
 
     /// Drop every grant a tool has: the tool itself and any allow rule its
@@ -318,7 +375,7 @@ impl PermissionGate {
     /// `class` is the registry's execution class (`None` for an unknown spec);
     /// `diff_summary` is pre-computed for `Ask` cards.
     ///
-    /// Precedence: deny > ask > allow > mode default.
+    /// Precedence: deny > full access > ask > allow > mode default.
     pub fn decide(
         &self,
         tool_name: &str,
@@ -328,11 +385,10 @@ impl PermissionGate {
         diff_summary: impl Into<String>,
     ) -> Decision {
         let d = self.decide_inner(tool_name, class, is_readonly, risk, diff_summary);
-        if self.headless {
+        if !self.can_ask() {
             match d {
                 Decision::Ask { .. } => Decision::Deny {
-                    reason: "requires human approval — unavailable inside a delegated subagent"
-                        .into(),
+                    reason: "requires human approval — unavailable in this context".into(),
                 },
                 d => d,
             }
@@ -355,6 +411,22 @@ impl PermissionGate {
                 reason: format!("`{tool_name}` denied by rule"),
             };
         }
+        // Full access is a per-call decision. Never create a persistent grant
+        // or a synthetic approval receipt when skipping the prompt.
+        // Human interactions can grant lasting access beyond this session.
+        if self.mode == PermissionMode::Bypass && class != Some(ToolClass::HumanInteraction) {
+            return Decision::Allow;
+        }
+        let effective_readonly = is_readonly || risk == CallRisk::Readonly;
+        if self.mode == PermissionMode::ReadOnly
+            && (!effective_readonly
+                || class == Some(ToolClass::Process)
+                || risk == CallRisk::Unknown)
+        {
+            return Decision::Deny {
+                reason: "readOnly: only read-only tools are available, no commands".into(),
+            };
+        }
         if risk == CallRisk::Critical {
             return if self.mode == PermissionMode::DontAsk || self.headless {
                 Decision::Deny {
@@ -368,6 +440,11 @@ impl PermissionGate {
         }
         // A call's risk can require approval above the mode default.
         if risk == CallRisk::RequiresApproval && !self.rules.allow.contains(tool_name) {
+            return Decision::Ask {
+                diff_summary: diff_summary.into(),
+            };
+        }
+        if risk == CallRisk::Unknown && !self.rules.allow.contains(tool_name) {
             return Decision::Ask {
                 diff_summary: diff_summary.into(),
             };
@@ -403,7 +480,7 @@ impl PermissionGate {
         if allowed {
             return Decision::Allow;
         }
-        let is_readonly = is_readonly || risk == CallRisk::Readonly;
+        let is_readonly = effective_readonly;
         // 4. Mode default.
         match self.mode {
             PermissionMode::Bypass => Decision::Allow,
@@ -429,8 +506,21 @@ impl PermissionGate {
                 // Calls requiring approval were already escalated above.
                 Decision::Allow
             }
-            PermissionMode::DontAsk => {
+            PermissionMode::ReadOnly => {
                 if is_readonly {
+                    Decision::Allow
+                } else {
+                    Decision::Deny {
+                        reason: "readOnly: only read-only tools are available, no commands".into(),
+                    }
+                }
+            }
+            PermissionMode::DontAsk => {
+                if class == Some(ToolClass::HumanInteraction) {
+                    Decision::Deny {
+                        reason: "dontAsk: interactive prompts are disabled".into(),
+                    }
+                } else if is_readonly {
                     Decision::Allow
                 } else {
                     Decision::Deny {
@@ -447,13 +537,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unknown_review_and_read_only_are_distinct_from_unattended_execution() {
+        let probe = |mode, class| gate(mode).decide("probe", class, false, CallRisk::Unknown, "");
+        assert!(matches!(
+            probe("auto", Some(ToolClass::Process)),
+            Decision::Ask { .. }
+        ));
+        assert_eq!(probe("bypass", Some(ToolClass::Process)), Decision::Allow);
+        assert_eq!(probe("bypass", None), Decision::Allow);
+        let mut g = gate("auto");
+        g.allow_tool_for_session("computer");
+        g.set_mode(PermissionMode::DontAsk);
+        assert!(matches!(
+            g.decide(
+                "computer",
+                Some(ToolClass::Process),
+                false,
+                CallRisk::Normal,
+                ""
+            ),
+            Decision::Deny { .. }
+        ));
+        assert_eq!(
+            g.decide(
+                "bash",
+                Some(ToolClass::Process),
+                false,
+                CallRisk::Readonly,
+                ""
+            ),
+            Decision::Allow
+        );
+        g.set_mode(PermissionMode::ReadOnly);
+        g.merge_rules(PermissionRules {
+            allow: ["write".into()].into(),
+            ..Default::default()
+        });
+        assert!(matches!(
+            g.decide(
+                "write",
+                Some(ToolClass::WorkspaceMutation),
+                false,
+                CallRisk::Normal,
+                ""
+            ),
+            Decision::Deny { .. }
+        ));
+        assert!(matches!(
+            g.decide(
+                "bash",
+                Some(ToolClass::Process),
+                false,
+                CallRisk::Readonly,
+                ""
+            ),
+            Decision::Deny { .. }
+        ));
+        assert_eq!(
+            g.decide(
+                "read",
+                Some(ToolClass::Observation),
+                true,
+                CallRisk::Normal,
+                ""
+            ),
+            Decision::Allow
+        );
+        g.set_mode(PermissionMode::Default);
+        assert!(matches!(
+            g.decide(
+                "computer",
+                Some(ToolClass::Process),
+                false,
+                CallRisk::Normal,
+                ""
+            ),
+            Decision::Ask { .. }
+        ));
+    }
+
+    #[test]
     fn label_is_chinese_and_follows_aliases() {
         // The switch notice reads the label of the parsed mode, so aliases
         // (`bypass`, `dont-ask`) must land on the same Chinese name.
         assert_eq!(PermissionMode::from_str("dontAsk").label(), "不询问");
         assert_eq!(PermissionMode::from_str("dont-ask").label(), "不询问");
         assert_eq!(PermissionMode::from_str("acceptEdits").label(), "接受编辑");
-        assert_eq!(PermissionMode::from_str("bypass").label(), "跳过权限");
+        assert_eq!(PermissionMode::from_str("bypass").label(), "完全访问");
         assert_eq!(PermissionMode::from_str("auto").label(), "自动");
         assert_eq!(PermissionMode::from_str("default").label(), "默认");
     }
@@ -632,10 +802,29 @@ mod tests {
     }
 
     #[test]
-    fn destructive_shell_asks_even_in_bypass() {
-        let g = gate("bypassPermissions");
+    fn full_access_skips_tool_and_action_prompts_without_granting_future_calls() {
+        let mut g = guarded_gate("bypassPermissions");
+        g.merge_rules(PermissionRules {
+            ask: ["guarded".into(), "guarded:launch".into()].into(),
+            deny: ["guarded:blocked".into()].into(),
+            ..Default::default()
+        });
+        for risk in [
+            CallRisk::Unknown,
+            CallRisk::RequiresApproval,
+            CallRisk::Critical,
+        ] {
+            let d = g.decide("guarded", None, false, risk, "");
+            assert_eq!(d, Decision::Allow);
+            assert_eq!(g.escalate("guarded", "launch", d, ""), Decision::Allow);
+        }
         assert!(matches!(
-            g.decide("bash", None, false, CallRisk::RequiresApproval, ""),
+            g.escalate("guarded", "blocked", Decision::Allow, ""),
+            Decision::Deny { .. }
+        ));
+        g.set_mode(PermissionMode::Auto);
+        assert!(matches!(
+            g.decide("guarded", None, false, CallRisk::Normal, ""),
             Decision::Ask { .. }
         ));
     }
@@ -695,7 +884,7 @@ mod tests {
 
     #[test]
     fn a_host_policy_asks_above_the_mode_default() {
-        for mode in ["default", "acceptEdits", "auto", "bypassPermissions"] {
+        for mode in ["default", "acceptEdits", "auto"] {
             let g = guarded_gate(mode);
             assert!(
                 matches!(
@@ -725,13 +914,7 @@ mod tests {
             Decision::Deny { .. }
         ));
 
-        for mode in [
-            "default",
-            "auto",
-            "bypassPermissions",
-            "acceptEdits",
-            "dontAsk",
-        ] {
+        for mode in ["default", "auto", "bypassPermissions", "acceptEdits"] {
             let mut g = guarded_gate(mode);
             g.allow_tool_for_session("guarded");
             assert!(
@@ -781,51 +964,25 @@ mod tests {
     #[test]
     fn auto_allows_safe_shell_and_edits_asks_destructive() {
         let g = gate("auto");
-        // file edits auto-run in auto
-        assert!(matches!(
-            g.decide("fuzzy_patch", None, false, CallRisk::Normal, ""),
-            Decision::Allow
-        ));
-        assert!(matches!(
-            g.decide("apply_patch", None, false, CallRisk::Normal, ""),
-            Decision::Allow
-        ));
-        assert!(matches!(
-            g.decide("write_file", None, false, CallRisk::Normal, ""),
-            Decision::Allow
-        ));
-
-        // safe non-readonly shell commands auto-run in auto
-        assert!(matches!(
-            g.decide("bash", None, false, CallRisk::Normal, ""),
-            Decision::Allow
-        ));
-        assert!(matches!(
-            g.decide("bash", None, false, CallRisk::Normal, ""),
-            Decision::Allow
-        ));
-        assert!(matches!(
-            g.decide("bash", None, false, CallRisk::Normal, ""),
-            Decision::Allow
-        ));
-        assert!(matches!(
-            g.decide("bash", None, false, CallRisk::Normal, ""),
-            Decision::Allow
-        ));
-
-        // destructive shell commands escalate to Ask even in auto
-        assert!(matches!(
-            g.decide("bash", None, false, CallRisk::RequiresApproval, ""),
-            Decision::Ask { .. }
-        ));
-        assert!(matches!(
-            g.decide("bash", None, false, CallRisk::RequiresApproval, ""),
-            Decision::Ask { .. }
-        ));
-        assert!(matches!(
-            g.decide("bash", None, false, CallRisk::RequiresApproval, ""),
-            Decision::Ask { .. }
-        ));
+        for (tool, class) in [
+            ("apply_patch", ToolClass::WorkspaceMutation),
+            ("bash", ToolClass::Process),
+        ] {
+            assert_eq!(
+                g.decide(tool, Some(class), false, CallRisk::Normal, ""),
+                Decision::Allow
+            );
+            for risk in [
+                CallRisk::Unknown,
+                CallRisk::RequiresApproval,
+                CallRisk::Critical,
+            ] {
+                assert!(matches!(
+                    g.decide(tool, Some(class), false, risk, ""),
+                    Decision::Ask { .. }
+                ));
+            }
+        }
     }
 
     #[test]
@@ -876,6 +1033,20 @@ mod tests {
         assert!(matches!(
             g.decide("bash", None, false, CallRisk::Normal, ""),
             Decision::Allow
+        ));
+    }
+
+    #[test]
+    fn full_access_preserves_workspace_link_consent() {
+        assert!(matches!(
+            gate("bypassPermissions").decide(
+                "link_workspace",
+                Some(ToolClass::HumanInteraction),
+                false,
+                CallRisk::RequiresApproval,
+                "",
+            ),
+            Decision::Ask { .. }
         ));
     }
 
@@ -1032,5 +1203,66 @@ mod tests {
         assert!(g.decide("bash", None, false, CallRisk::Normal, "") == Decision::Allow);
         // Nothing to revoke the second time → no spurious notice.
         assert!(!g.revoke_grants("guarded"));
+    }
+
+    #[test]
+    fn allow_rule_preapproves_unknown_outside_readonly_and_dont_ask_blocks_human_prompts() {
+        let mut g = gate("dontAsk");
+        // Without a rule, plugin/unknown risk is denied in dontAsk.
+        assert!(matches!(
+            g.decide("plugin_tool", None, false, CallRisk::Unknown, ""),
+            Decision::Deny { .. }
+        ));
+        // Interactive prompts like `ask_question` are disabled in dontAsk.
+        assert!(matches!(
+            g.decide(
+                "ask_question",
+                Some(ToolClass::HumanInteraction),
+                true,
+                CallRisk::Normal,
+                ""
+            ),
+            Decision::Deny { .. }
+        ));
+        // Explicit `rules.allow` pre-approves `CallRisk::Unknown` in dontAsk.
+        g.merge_rules(PermissionRules {
+            allow: ["plugin_tool".into()].into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            g.decide("plugin_tool", None, false, CallRisk::Unknown, ""),
+            Decision::Allow
+        );
+        // `readOnly` still refuses `CallRisk::Unknown` even with `rules.allow`,
+        // allows `ask_question` and read-only orchestration (`delegate`), and
+        // allows read-only scope prompts only for read-only calls.
+        g.set_mode(PermissionMode::ReadOnly);
+        assert!(matches!(
+            g.decide("plugin_tool", None, false, CallRisk::Unknown, ""),
+            Decision::Deny { .. }
+        ));
+        assert_eq!(
+            g.decide(
+                "ask_question",
+                Some(ToolClass::HumanInteraction),
+                true,
+                CallRisk::Normal,
+                ""
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            g.decide(
+                "delegate",
+                Some(ToolClass::Orchestration),
+                false,
+                CallRisk::Readonly,
+                ""
+            ),
+            Decision::Allow
+        );
+        assert!(g.can_ask_scope(true));
+        assert!(!g.can_ask_scope(false));
+        assert!(!g.can_ask());
     }
 }

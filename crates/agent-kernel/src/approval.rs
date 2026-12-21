@@ -134,6 +134,7 @@ mod tests {
     fn only_engine_pickup_acknowledges_the_matching_card() {
         let inbox = ApprovalInbox::default();
         let event = UiEvent::ApprovalRequested {
+            reason: None,
             call_id: None,
             request_id: 7,
             tool_name: "computer".into(),

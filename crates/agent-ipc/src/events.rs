@@ -217,6 +217,9 @@ pub enum UiEvent {
     /// `ToolDecision` so a stale verdict can't land on a different pending
     /// approval (P1-a).
     ApprovalRequested {
+        /// Machine-readable classification. Never include arguments or paths.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         call_id: Option<String>,
         request_id: u64,

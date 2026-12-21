@@ -1312,7 +1312,11 @@ impl<'turn> InvocationGateway<'turn> {
     ) -> Result<(), String> {
         self.check_cancel(outcome)?;
         self.ensure_current(&call.name, resolved)?;
-        if !self.engine.with_permissions(|gate| gate.can_ask()) {
+        let readonly_call = resolved.readonly() || risk == CallRisk::Readonly;
+        if !self
+            .engine
+            .with_permissions(|gate| gate.can_ask_scope(readonly_call))
+        {
             outcome.status = InvocationStatus::Denied;
             return Err(
                 "directory access requires human approval — unavailable in this context".into(),
@@ -1475,10 +1479,19 @@ impl<'turn> InvocationGateway<'turn> {
                     }
                     (review.risk, review.summary, review.action, review.prepare)
                 } else {
-                    (CallRisk::Normal, None, None, None)
+                    let risk = if !spec.readonly
+                        && matches!(
+                            spec.class,
+                            ToolClass::Process | ToolClass::WorkspaceMutation
+                        ) {
+                        CallRisk::Unknown
+                    } else {
+                        CallRisk::Normal
+                    };
+                    (risk, None, None, None)
                 }
             }
-            ResolvedTool::Plugin { .. } => (CallRisk::Normal, None, None, None),
+            ResolvedTool::Plugin { .. } => (CallRisk::Unknown, None, None, None),
         };
         let readonly = resolved.readonly() || risk == CallRisk::Readonly;
         if observation_only
@@ -1532,10 +1545,15 @@ impl<'turn> InvocationGateway<'turn> {
         } else {
             None
         };
-        let diff = staged
-            .as_ref()
-            .map(|r| r.content.clone())
-            .or(review_summary)
+        // A fallback match is known only after staging. Escalate before
+        // approval and keep the stronger decision through commit.
+        let risk = if staged.as_ref().is_some_and(|r| r.fuzzy) && risk != CallRisk::Critical {
+            CallRisk::RequiresApproval
+        } else {
+            risk
+        };
+        let diff = review_summary
+            .or_else(|| staged.as_ref().map(|r| r.content.clone()))
             .unwrap_or_else(|| {
                 args.get("path")
                     .and_then(Value::as_str)
@@ -1736,7 +1754,18 @@ impl<'turn> InvocationGateway<'turn> {
                 )
                 .await?;
                 let actions = Vec::new();
+                let policy_name = self
+                    .native
+                    .as_ref()
+                    .map_or(call.name.as_str(), |(_, name)| *name);
                 let event = UiEvent::ApprovalRequested {
+                    reason: Some(
+                        self.engine
+                            .with_permissions(|g| {
+                                g.approval_reason(policy_name, action, risk, fuzzy)
+                            })
+                            .into(),
+                    ),
                     call_id: Some(call.id.clone()),
                     request_id,
                     tool_name: call.name.clone(),
@@ -1755,6 +1784,7 @@ impl<'turn> InvocationGateway<'turn> {
                     &self.io.cancel,
                     self.deadline(),
                     &self.io.ui_tx,
+                    false,
                 );
                 let verdict = if self.binding().is_some() {
                     self.active(wait, outcome).await?
@@ -1763,6 +1793,11 @@ impl<'turn> InvocationGateway<'turn> {
                 };
                 drop(registration);
                 match verdict {
+                    DecisionWait::Restricted => {
+                        outcome.status = InvocationStatus::Denied;
+                        outcome.denied = true;
+                        Err("approval withdrawn by current permission mode".into())
+                    }
                     DecisionWait::Cancelled => {
                         outcome.status = InvocationStatus::Cancelled;
                         outcome.audit.stop_reason = Some(InvocationStopReason::Cancelled);

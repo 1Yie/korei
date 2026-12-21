@@ -303,7 +303,7 @@ async fn scoped_stages_use_one_binding_and_scopes_share_the_parent_budget() {
 async fn scoped_discovery_and_plugin_dispatch_never_fall_back_to_root() {
     let root_runs = Arc::new(AtomicUsize::new(0));
     let scoped_runs = Arc::new(AtomicUsize::new(0));
-    let (mut engine, io, _) = harness(Vec::new());
+    let (mut engine, io, mut rx) = harness(Vec::new());
     let root: PluginHandle = Default::default();
     *root.write().unwrap() = Some(Arc::new(Router {
         name: "root",
@@ -326,10 +326,16 @@ async fn scoped_discovery_and_plugin_dispatch_never_fall_back_to_root() {
         .invoke(request("root", "root", r#"{"value":1}"#))
         .await
         .ok());
-    assert!(gateway
-        .invoke(request("scoped", "scoped", r#"{"value":1}"#))
-        .await
-        .ok());
+    engine
+        .permissions_writer()
+        .write()
+        .unwrap()
+        .set_mode(PermissionMode::Auto);
+    let (result, ()) = tokio::join!(
+        gateway.invoke(request("scoped", "scoped", r#"{"value":1}"#)),
+        approve_unknown(&engine, &mut rx)
+    );
+    assert!(result.ok());
     assert_eq!(root_runs.load(Ordering::SeqCst), 0);
     assert_eq!(scoped_runs.load(Ordering::SeqCst), 1);
     scope.close().await.unwrap();
@@ -1317,7 +1323,7 @@ async fn script_discovery_uses_the_role_and_only_successful_calls_inform_routing
     let log = role.log.clone();
     let restricted = role.restricted.clone();
     let runs = Arc::new(AtomicUsize::new(0));
-    let (mut engine, io, _) = harness(vec![
+    let (mut engine, io, mut rx) = harness(vec![
         tool("probe", true, runs.clone()),
         tool("hidden", false, runs.clone()),
         agent_kernel::tools::batch::spec(),
@@ -1377,10 +1383,16 @@ async fn script_discovery_uses_the_role_and_only_successful_calls_inform_routing
         .invoke(request("write", "hidden", r#"{"value":3}"#))
         .await
         .ok());
-    assert!(gateway
-        .invoke(request("plugin", "external", r#"{"value":4}"#))
-        .await
-        .ok());
+    engine
+        .permissions_writer()
+        .write()
+        .unwrap()
+        .set_mode(PermissionMode::Auto);
+    let (result, ()) = tokio::join!(
+        gateway.invoke(request("plugin", "external", r#"{"value":4}"#)),
+        approve_unknown(&engine, &mut rx)
+    );
+    assert!(result.ok());
     assert_eq!(
         *log.lock().unwrap(),
         ["probe", "probe", "batch_execute", "hidden", "external"]
@@ -1408,7 +1420,7 @@ async fn discovery_and_dispatch_follow_live_mode_and_plugin_view_without_fallbac
     let plugin_runs = Arc::new(AtomicUsize::new(0));
     let mut builtin = tool("probe", true, builtin_runs);
     builtin.exec = Arc::new(|_, _| async { Err(ToolError::Failed("real failure".into())) }.boxed());
-    let (mut engine, io, _) = harness(vec![builtin]);
+    let (mut engine, io, mut rx) = harness(vec![builtin]);
     let handle: PluginHandle = Default::default();
     *handle.write().unwrap() = Some(Arc::new(Router {
         name: "probe",
@@ -1440,10 +1452,16 @@ async fn discovery_and_dispatch_follow_live_mode_and_plugin_view_without_fallbac
         .await
         .content
         .contains("invalid"));
-    assert!(gateway
-        .invoke(request("plugin", "external", r#"{"value":1}"#))
-        .await
-        .ok());
+    engine
+        .permissions_writer()
+        .write()
+        .unwrap()
+        .set_mode(PermissionMode::Auto);
+    let (result, ()) = tokio::join!(
+        gateway.invoke(request("plugin", "external", r#"{"value":1}"#)),
+        approve_unknown(&engine, &mut rx)
+    );
+    assert!(result.ok());
     *mode.write().unwrap() = "restricted".into();
     assert!(gateway.list().unwrap().is_empty());
     assert!(gateway.describe("external").is_err());
@@ -1725,7 +1743,7 @@ async fn staged_commit_requires_approval_and_verification() {
 }
 
 #[test]
-fn critical_risk_always_requires_a_human_and_preserves_existing_precedence() {
+fn critical_risk_requires_approval_except_in_full_access_and_preserves_denials() {
     for mode in [
         PermissionMode::Default,
         PermissionMode::AcceptEdits,
@@ -1746,7 +1764,9 @@ fn critical_risk_always_requires_a_human_and_preserves_existing_precedence() {
                 CallRisk::Critical,
                 "critical",
             );
-            assert!(if mode == PermissionMode::DontAsk {
+            assert!(if mode == PermissionMode::Bypass {
+                decision == Decision::Allow
+            } else if mode == PermissionMode::DontAsk {
                 matches!(decision, Decision::Deny { .. })
             } else {
                 matches!(decision, Decision::Ask { .. })
@@ -1967,6 +1987,7 @@ async fn scope_permission_tightening_requires_separate_tool_approval() {
                 if !actions.is_empty() {
                     let mut rules = PermissionRules::default();
                     rules.ask.insert("probe".into());
+                    writer.write().unwrap().set_mode(PermissionMode::Auto);
                     writer.write().unwrap().merge_rules(rules);
                     *decision.lock().unwrap() = Some((
                         request_id,
@@ -2605,7 +2626,7 @@ async fn approval_mutation_and_policy_lock_waits_observe_deadline() {
         if phase == "approval" {
             let mut rules = PermissionRules::default();
             rules.ask.insert("probe".into());
-            engine.set_permissions(PermissionGate::new(PermissionMode::Bypass, rules));
+            engine.set_permissions(PermissionGate::new(PermissionMode::Auto, rules));
         }
         if phase == "policy" {
             engine.set_policy(Box::new(PausedPolicy {
@@ -3430,4 +3451,113 @@ async fn slow_first_batch_item_does_not_block_fifth_and_report_is_ordered() {
     .unwrap();
     assert!(result.content.contains("5 ok"), "{}", result.content);
     assert!(result.content.find("item-0").unwrap() < result.content.find("item-4").unwrap());
+}
+
+async fn approve_unknown(engine: &Engine, rx: &mut UiReceiver) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let UiEvent::ApprovalRequested {
+                request_id, reason, ..
+            } = rx.recv().await.unwrap()
+            {
+                assert_eq!(reason.as_deref(), Some("unknown"));
+                *engine.decision_slot().lock().unwrap() = Some((
+                    request_id,
+                    ToolVerdict {
+                        approved: true,
+                        action: None,
+                    },
+                ));
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tightening_while_waiting_retires_the_card_without_dispatch() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (mut engine, io, mut rx) = harness(vec![tool("write", false, runs.clone())]);
+    engine.set_permissions(PermissionGate::from_mode_str("default"));
+    let writer = engine.permissions_writer();
+    let turn = InvocationTurn::default();
+    let gateway = engine.invocation_gateway(&io, &turn, None);
+    let tighten = async {
+        loop {
+            if let UiEvent::ApprovalRequested { reason, .. } = rx.recv().await.unwrap() {
+                assert_eq!(reason.as_deref(), Some("unknown"));
+                writer.write().unwrap().set_mode(PermissionMode::ReadOnly);
+                return;
+            }
+        }
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            gateway.invoke(request("change", "write", r#"{"value":1}"#)),
+            tighten
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.status, InvocationStatus::Denied);
+    assert!(engine.approvals().pending().is_none());
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn approximate_preview_requires_fresh_approval_before_commit_in_auto() {
+    let writes = Arc::new(AtomicUsize::new(0));
+    let mut spec = tool("patch", false, writes.clone());
+    spec.staged = true;
+    spec.review = Some(Arc::new(|_, _| Default::default()));
+    let applied = writes.clone();
+    spec.exec = Arc::new(move |_, _| {
+        let applied = applied.clone();
+        async move {
+            Ok(ToolResult {
+                fuzzy: true,
+                commit: Some(Commit::new(async move {
+                    applied.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })),
+                ..ToolResult::text("preview")
+            })
+        }
+        .boxed()
+    });
+    let (mut engine, io, mut events) = harness(vec![spec]);
+    let mut gate = PermissionGate::from_mode_str("auto");
+    gate.allow_tool_for_session("patch");
+    engine.set_permissions(gate);
+    let turn = InvocationTurn::default();
+    let gateway = engine.invocation_gateway(&io, &turn, None);
+    let refuse = async {
+        loop {
+            if let UiEvent::ApprovalRequested {
+                request_id,
+                reason,
+                fuzzy,
+                ..
+            } = events.recv().await.unwrap()
+            {
+                assert!(fuzzy);
+                assert_eq!(reason.as_deref(), Some("approximate_match"));
+                *engine.decision_slot().lock().unwrap() =
+                    Some((request_id, ToolVerdict::default()));
+                return;
+            }
+        }
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            gateway.invoke(request("edit", "patch", r#"{"value":1}"#)),
+            refuse
+        )
+    })
+    .await
+    .unwrap();
+    assert!(!outcome.ok());
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
 }

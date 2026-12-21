@@ -230,11 +230,13 @@ pub enum CallRisk {
     /// Use the tool's static metadata and the permission mode.
     #[default]
     Normal,
+    /// Unclassified side effects require review in automatic mode.
+    Unknown,
     /// This call only observes, even if other calls of the same tool mutate.
     Readonly,
-    /// Ask above the mode default unless the tool is explicitly allowed.
+    /// Ask unless the tool is explicitly allowed or full access applies.
     RequiresApproval,
-    /// Require a fresh human decision even under allow rules or bypass mode.
+    /// Require a fresh human decision despite allow rules, unless full access applies.
     Critical,
 }
 
