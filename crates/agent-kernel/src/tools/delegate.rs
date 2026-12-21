@@ -462,7 +462,21 @@ pub fn deliver_child_decision(
     action: Option<String>,
 ) -> bool {
     let mut routes = CHILD_APPROVALS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(PendingApproval { slot, .. }) = routes.remove(&(owner, child, request_id)) else {
+    let key = (owner, child, request_id);
+    let Some(pending) = routes.get(&key) else {
+        return false;
+    };
+    let UiEvent::ApprovalRequested { actions, .. } = &pending.event else {
+        return false;
+    };
+    if (approved
+        && !actions.is_empty()
+        && !actions.iter().any(|a| Some(&a.id) == action.as_ref()))
+        || (action.is_some() && (!approved || actions.is_empty()))
+    {
+        return false;
+    }
+    let Some(PendingApproval { slot, .. }) = routes.remove(&key) else {
         return false;
     };
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((
@@ -2049,6 +2063,7 @@ fn spawn_forwarder(
                 // who is reading this stream. It keeps its own `child_id` so
                 // the click lands on the child's engine, not the parent's.
                 UiEvent::ApprovalRequested {
+                    reason,
                     call_id,
                     request_id,
                     tool_name,
@@ -2057,6 +2072,7 @@ fn spawn_forwarder(
                     actions,
                     ..
                 } => UiEvent::ApprovalRequested {
+                    reason,
                     call_id,
                     request_id,
                     tool_name,
@@ -2089,8 +2105,9 @@ struct DelegateArgs {
     /// no conversation history, only this text and the installed capabilities.
     /// Restrict every child to read-only tools (inspection, research,
     /// verification). Default false — the child may use the full child registry
-    /// under the headless gate; operations requiring human approval are denied. The
-    /// child runs until it finishes — no time limit and no round cap.
+    /// under the session's permission gate (interactive approvals when enabled
+    /// by the host, otherwise headless denial). The child runs until it finishes
+    /// — no time limit and no round cap.
     #[serde(default)]
     readonly: bool,
     /// Optional named subagent profile from the host's available catalog.
@@ -2124,14 +2141,33 @@ pub fn spec() -> ToolSpec {
              is needed and no independent work remains, call `wait_child` with its child_id.\n\
              Do not repeat the delegated review or repository reads to fill the wait.",
         ),
-        // Not readonly: the delegation act itself writes nothing, but a
-        // full child may mutate state — so `default` mode asks once, and a
-        // readonly-only registry excludes it entirely.
+        // Not readonly: a full child may mutate state, while `readonly: true`
+        // (or a read-only named profile) restricts the child to inspection
+        // tools and reports `CallRisk::Readonly` via `review`.
         readonly: false,
         class: super::registry::ToolClass::Orchestration,
         network: false,
         staged: false,
-        review: None,
+        review: Some(Arc::new(|args, ctx: &Arc<ToolCtx>| {
+            let readonly = args
+                .get("readonly")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || args
+                    .get("agent")
+                    .and_then(|v| v.as_str())
+                    .and_then(|name| ctx.subagent().and_then(|s| s.0.host.resolve(ctx, name)))
+                    .is_some_and(|spec| spec.readonly);
+            agent_tool::Review {
+                risk: if readonly {
+                    agent_tool::CallRisk::Readonly
+                } else {
+                    agent_tool::CallRisk::Normal
+                },
+                action: Some(if readonly { "readonly" } else { "write" }.into()),
+                ..Default::default()
+            }
+        })),
         // A cancelled child ends this call itself, naming the child it stopped
         // — racing the turn's cancel here would throw that id away.
         cancel_aware: true,
@@ -2673,6 +2709,7 @@ mod tests {
         .expect("a parent sink means a forwarder runs");
 
         let _ = child_sink.send(UiEvent::ApprovalRequested {
+            reason: None,
             call_id: None,
             request_id: 42,
             tool_name: "bash".into(),
@@ -2704,6 +2741,7 @@ mod tests {
         let slot: ApprovalSlot = Arc::new(std::sync::Mutex::new(None));
         let owner = ChildOwner::new();
         let event = UiEvent::ApprovalRequested {
+            reason: None,
             call_id: None,
             request_id: 9_000_042,
             child_id: Some(7),
@@ -2908,5 +2946,54 @@ mod tests {
         let listed = active_children(ChildOwner(41));
         assert!(listed.contains(&mine), "{listed:?}");
         assert!(!listed.contains(&theirs), "{listed:?}");
+    }
+
+    #[test]
+    fn deliver_child_decision_validates_actions_without_dropping_pending_card() {
+        let slot: ApprovalSlot = Arc::new(std::sync::Mutex::new(None));
+        let event = UiEvent::ApprovalRequested {
+            reason: Some("scope".into()),
+            call_id: None,
+            request_id: 9001,
+            tool_name: "smart_read".into(),
+            diff: "scope".into(),
+            fuzzy: false,
+            actions: vec![agent_ipc::events::ApprovalAction {
+                id: "link_session".into(),
+                label: "allow".into(),
+                description: None,
+            }],
+            child_id: Some(88),
+        };
+        let _route = route_child_approval(ChildOwner(501), 88, 9001, slot.clone(), &event);
+        // Invalid action must fail and leave the card intact for a valid retry.
+        assert!(!deliver_child_decision(
+            ChildOwner(501),
+            88,
+            9001,
+            true,
+            Some("bogus_action".into())
+        ));
+        assert!(!deliver_child_decision(ChildOwner(501), 88, 9001, true, None));
+        assert!(slot.lock().unwrap().is_none());
+        // Valid action succeeds and consumes the route.
+        assert!(deliver_child_decision(
+            ChildOwner(501),
+            88,
+            9001,
+            true,
+            Some("link_session".into())
+        ));
+        let delivered = slot.lock().unwrap().take().expect("delivered verdict");
+        assert_eq!(delivered.0, 9001);
+        assert!(delivered.1.approved);
+        assert_eq!(delivered.1.action.as_deref(), Some("link_session"));
+        assert!(!deliver_child_decision(
+            ChildOwner(501),
+            88,
+            9001,
+            true,
+            Some("link_session".into())
+        ));
     }
 }
