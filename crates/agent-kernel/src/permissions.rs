@@ -339,6 +339,11 @@ impl PermissionGate {
         }
     }
 
+    /// An idle session with ephemeral grants cannot be rebuilt from its configuration.
+    pub fn has_session_grants(&self) -> bool {
+        !self.session_grants.is_empty()
+    }
+
     /// Whitelist `tool_name` for the rest of this session. The grant lives on
     /// this gate, dies with the actor, and never changes persistent config.
     pub fn allow_tool_for_session(&mut self, tool_name: &str) {
@@ -1143,6 +1148,7 @@ mod tests {
     #[test]
     fn set_mode_keeps_the_session_grant() {
         let mut g = guarded_gate("default");
+        assert!(!g.has_session_grants());
         g.allow_tool_for_session("guarded");
         g.set_mode(PermissionMode::from_str("auto"));
         assert_eq!(g.mode(), PermissionMode::Auto);
@@ -1156,6 +1162,9 @@ mod tests {
             ),
             Decision::Allow
         );
+        assert!(g.has_session_grants());
+        g.revoke_grants("guarded");
+        assert!(!g.has_session_grants());
     }
     #[test]
     fn action_rules_restrict_session_grants_and_children() {
