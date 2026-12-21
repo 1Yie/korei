@@ -138,10 +138,42 @@ fn args_preview_of(args: &serde_json::Value) -> String {
         }
     };
     for key in [
-        "path", "command", "pattern", "query", "file", "action", "url", "target",
+        "path", "output", "command", "pattern", "query", "file", "action", "url", "target",
     ] {
         if let Some(s) = args.get(key).and_then(|v| v.as_str()) {
             return clip(s);
+        }
+    }
+    if let Some(items) = args.get("args").and_then(|v| v.as_array()) {
+        let tokens: Vec<&str> = items.iter().filter_map(|v| v.as_str()).collect();
+        // Extract `-o`/`--output` target first, then any document path arg.
+        for (i, tok) in tokens.iter().enumerate() {
+            if matches!(*tok, "-o" | "--output" | "--out") {
+                if let Some(next) = tokens.get(i + 1) {
+                    return clip(next);
+                }
+            }
+            if let Some(val) = tok
+                .strip_prefix("-o=")
+                .or_else(|| tok.strip_prefix("--output="))
+                .or_else(|| tok.strip_prefix("--out="))
+            {
+                if !val.trim().is_empty() {
+                    return clip(val);
+                }
+            }
+        }
+        for tok in tokens.iter().skip(1) {
+            let lower = tok.to_ascii_lowercase();
+            if [".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".pdf"]
+                .iter()
+                .any(|ext| lower.ends_with(ext))
+            {
+                return clip(tok);
+            }
+        }
+        if !tokens.is_empty() {
+            return clip(&tokens.join(" "));
         }
     }
     if let Some(obj) = args.as_object() {
@@ -159,6 +191,7 @@ fn args_preview_of(args: &serde_json::Value) -> String {
 /// How an approval wait ended. A cancel, a timeout and a deliberate refusal
 /// are three different things: only the last one is the user's decision.
 enum DecisionWait {
+    Restricted,
     /// The user answered the card.
     Verdict(crate::tools::registry::ToolVerdict),
     /// The turn was cancelled while the card was open.
@@ -348,6 +381,10 @@ pub struct Engine {
     /// default — the host installs its own (the coding product's
     /// `agent-coding` policy) before the first turn.
     policy: Box<dyn crate::turn_policy::TurnPolicy>,
+    /// Optional path-containment predicate for `<attached-image path="…"/>`
+    /// markers extracted from user prompts/steers. Installed by the host so
+    /// markers cannot read arbitrary files outside authorized workspace roots.
+    attachment_scope: Option<Arc<dyn Fn(&std::path::Path) -> bool + Send + Sync>>,
     /// Thinking / reasoning intensity level (e.g. "off", "low", "medium",
     /// "high", "max"). Shared slot like `permissions` — the bridge reads it
     /// to report a session's live level back to the UI.
@@ -406,6 +443,7 @@ impl Engine {
             hooks: crate::hooks::HookChain::new(),
             plugin_router: None,
             policy: Box::new(crate::turn_policy::NoopPolicy),
+            attachment_scope: None,
             thinking_level: Arc::new(std::sync::RwLock::new(None)),
             thinking_level_map: None,
             model_params: agent_llm_core::ModelParams::EMPTY,
@@ -417,6 +455,15 @@ impl Engine {
     /// these from config at spawn and on every model switch.
     pub fn set_model_params(&mut self, params: agent_llm_core::ModelParams) {
         self.model_params = params;
+    }
+
+    /// Install a path-containment predicate for `<attached-image path="…"/>`
+    /// markers extracted from user prompts and steers.
+    pub fn set_attachment_scope(
+        &mut self,
+        scope: Arc<dyn Fn(&std::path::Path) -> bool + Send + Sync>,
+    ) {
+        self.attachment_scope = Some(scope);
     }
 
     /// The active model's per-model wire settings.
@@ -928,7 +975,7 @@ impl Engine {
         // they ride the wire as real image parts when the model declares
         // vision, else degrade to path references plus a notice so the
         // user knows the attachment was dropped.
-        let images = extract_attached_images(&user_text);
+        let images = extract_attached_images(&user_text, self.attachment_scope.as_deref());
         // Fresh provenance record for this turn — see `TurnOutcome::steers`.
         self.steers_this_turn.clear();
         self.denials_this_turn.clear();
@@ -1042,7 +1089,8 @@ impl Engine {
                 // Steering can carry `<attached-image>` markers too — same
                 // extraction as the turn-start path; a text-only model
                 // just keeps the path reference (no mid-turn notice spam).
-                let steer_images = extract_attached_images(&steer);
+                let steer_images =
+                    extract_attached_images(&steer, self.attachment_scope.as_deref());
                 let mut steer_msg = ChatMessage::user_steer(&steer);
                 if !steer_images.is_empty() && (self.routing() || self.supports_images()) {
                     steer_msg = steer_msg.with_images(steer_images);
@@ -2318,6 +2366,7 @@ impl Engine {
             self.set_state(io, state).await;
         }
         let event = UiEvent::ApprovalRequested {
+            reason: Some("scope".into()),
             call_id: Some(call.id.clone()),
             request_id,
             tool_name: call.name.clone(),
@@ -2332,7 +2381,7 @@ impl Engine {
             .then(|| self.approvals.register(request_id, &event));
         let _ = io.ui_tx.send(event);
         let wait = self
-            .wait_for_decision(request_id, &io.cancel, deadline, &io.ui_tx)
+            .wait_for_decision(request_id, &io.cancel, deadline, &io.ui_tx, readonly)
             .await;
         drop(registration);
         let state = AgentState::ExecutingTool {
@@ -2346,6 +2395,10 @@ impl Engine {
         }
         let verdict = match wait {
             DecisionWait::Verdict(v) => v,
+            DecisionWait::Restricted => {
+                *status = invocation::InvocationStatus::Denied;
+                return Err("directory approval withdrawn by current permission mode".into());
+            }
             DecisionWait::Cancelled => {
                 *status = invocation::InvocationStatus::Cancelled;
                 audit.stop_reason = Some(invocation::InvocationStopReason::Cancelled);
@@ -2402,6 +2455,7 @@ impl Engine {
         cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         invocation_deadline: Option<std::time::Instant>,
         ui: &crate::channels::UiSink,
+        allow_readonly_scope: bool,
     ) -> DecisionWait {
         let started = tokio::time::Instant::now();
         loop {
@@ -2431,10 +2485,23 @@ impl Engine {
                     slot.take();
                     return DecisionWait::TimedOut;
                 }
+                if !self.with_permissions(|g| {
+                    if allow_readonly_scope {
+                        g.can_ask_scope(true)
+                    } else {
+                        g.can_ask()
+                    }
+                }) {
+                    slot.take();
+                    return DecisionWait::Restricted;
+                }
                 if let Some(verdict) = self.approvals.accept(request_id, |tool_name| {
                     let Ok(mut gate) = self.permissions.write() else {
                         return false;
                     };
+                    if !gate.can_ask() {
+                        return false;
+                    }
                     gate.allow_tool_for_session(&tool_name);
                     let _ = ui.send(UiEvent::SessionToolWhitelisted {
                         tool_name,
@@ -2487,22 +2554,98 @@ impl Engine {
     }
 }
 
+/// Strip Markdown fenced code blocks (` ``` ` / `~~~`) and inline backtick code
+/// spans so literal examples mentioning `<attached-image …/>` inside code are
+/// never treated as real file attachments.
+fn strip_code_regions(text: &str) -> String {
+    let mut prose = String::with_capacity(text.len());
+    let mut fence: Option<(u8, usize)> = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start_matches(' ');
+        let leading_spaces = line.len() - trimmed.len();
+        let bytes = trimmed.as_bytes();
+        if let Some((ch, min_len)) = fence {
+            if leading_spaces <= 3 && bytes.first() == Some(&ch) {
+                let run = bytes.iter().take_while(|&&b| b == ch).count();
+                if run >= min_len && trimmed[run..].trim().is_empty() {
+                    fence = None;
+                }
+            }
+            continue;
+        }
+        if leading_spaces <= 3 && matches!(bytes.first(), Some(b'`' | b'~')) {
+            let ch = bytes[0];
+            let run = bytes.iter().take_while(|&&b| b == ch).count();
+            if run >= 3 && (ch == b'~' || !trimmed[run..].contains('`')) {
+                fence = Some((ch, run));
+                continue;
+            }
+        }
+        // Filter inline backtick code spans on non-fenced lines.
+        let mut rest = line;
+        while let Some(tick) = rest.find('`') {
+            prose.push_str(&rest[..tick]);
+            let after_start = &rest[tick..];
+            let run = after_start.bytes().take_while(|&b| b == b'`').count();
+            let body = &after_start[run..];
+            let delim = &after_start[..run];
+            let mut search = body;
+            let mut closed = None;
+            let mut offset = 0;
+            while let Some(pos) = search.find(delim) {
+                let after_delim = &search[pos + run..];
+                let prev_tick = pos > 0 && search.as_bytes()[pos - 1] == b'`';
+                let next_tick = after_delim.starts_with('`');
+                if !prev_tick && !next_tick {
+                    closed = Some(offset + pos + run);
+                    break;
+                }
+                let advance = pos + 1;
+                offset += advance;
+                search = &search[advance..];
+            }
+            if let Some(end) = closed {
+                rest = &body[end..];
+            } else {
+                // Unclosed backtick run is literal text, not a code span.
+                prose.push_str(delim);
+                rest = body;
+            }
+        }
+        prose.push_str(rest);
+    }
+    prose
+}
+
 /// Pull `<attached-image path="…"/>` markers out of a prompt — the
 /// composer's image-attachment channel, mirroring `<attached-file>`.
 /// The marker itself stays in `content` (path provenance the model can
 /// act on with `read`/`bash`); the returned refs become real wire parts
 /// when the model declares `"image"` input.
-fn extract_attached_images(text: &str) -> Vec<agent_llm_core::types::ImageRef> {
+///
+/// Code blocks / inline code are skipped, `..` segments are rejected, and
+/// when `scope` is installed, paths outside authorized workspace roots (or
+/// escaping via symlinks) are ignored.
+fn extract_attached_images(
+    text: &str,
+    scope: Option<&(dyn Fn(&std::path::Path) -> bool + Send + Sync)>,
+) -> Vec<agent_llm_core::types::ImageRef> {
     const TAG: &str = "<attached-image path=\"";
+    let prose = strip_code_regions(text);
     let mut out = Vec::new();
-    let mut rest = text;
+    let mut rest = prose.as_str();
     while let Some(start) = rest.find(TAG) {
         let after = &rest[start + TAG.len()..];
         let Some(end) = after.find('"') else { break };
-        if let Some(img) =
-            agent_llm_core::types::ImageRef::for_path(std::path::PathBuf::from(&after[..end]))
-        {
-            out.push(img);
+        let raw = &after[..end];
+        let path = std::path::PathBuf::from(raw);
+        let has_parent_dir = path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        if !raw.is_empty() && !has_parent_dir && scope.map_or(true, |check| check(&path)) {
+            if let Some(img) = agent_llm_core::types::ImageRef::for_path(path) {
+                out.push(img);
+            }
         }
         rest = &after[end..];
     }
@@ -2685,10 +2828,55 @@ mod tests {
     #[test]
     fn extracts_attached_image_markers() {
         let text = "看看这张图\n\n<attached-image path=\"/ws/.husk/attachments/cat-a1b2.png\" name=\"cat.png\"/>\n\n<attached-image path=\"/ws/.husk/attachments/doc-c3d4.txt\"/>";
-        let imgs = extract_attached_images(text);
+        let imgs = extract_attached_images(text, None);
         assert_eq!(imgs.len(), 1); // .txt isn't an image type
         assert_eq!(imgs[0].media_type, "image/png");
         assert!(imgs[0].path.ends_with("cat-a1b2.png"));
-        assert!(extract_attached_images("plain text").is_empty());
+        assert!(extract_attached_images("plain text", None).is_empty());
+    }
+
+    #[test]
+    fn extract_attached_images_skips_code_parent_dirs_and_out_of_scope_paths() {
+        let text = concat!(
+            "Inline `<attached-image path=\"/ws/inline.png\"/>` ignored.\n",
+            "```md\n<attached-image path=\"/ws/fenced.png\"/>\n```\n",
+            "<attached-image path=\"/ws/../secret.png\"/>\n",
+            "<attached-image path=\"/etc/outside.png\"/>\n",
+            "<attached-image path=\"/ws/.husk/attachments/ok.png\"/>",
+        );
+        let scope = |p: &std::path::Path| p.starts_with("/ws");
+        let imgs = extract_attached_images(text, Some(&scope));
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].path, std::path::PathBuf::from("/ws/.husk/attachments/ok.png"));
+    }
+
+    #[test]
+    fn args_preview_extracts_office_merge_output_and_exec_targets() {
+        assert_eq!(
+            args_preview_of(&serde_json::json!({
+                "template": "tpl.docx",
+                "output": "out/final.docx",
+                "data": "{}"
+            })),
+            "out/final.docx"
+        );
+        assert_eq!(
+            args_preview_of(&serde_json::json!({
+                "args": ["convert", "deck.pptx", "-o", "deck.pdf"]
+            })),
+            "deck.pdf"
+        );
+        assert_eq!(
+            args_preview_of(&serde_json::json!({
+                "args": ["convert", "deck.pptx", "--output=out/deck.pdf"]
+            })),
+            "out/deck.pdf"
+        );
+        assert_eq!(
+            args_preview_of(&serde_json::json!({
+                "args": ["set", "report.docx", "/p[1]", "--prop", "text=Hi"]
+            })),
+            "report.docx"
+        );
     }
 }

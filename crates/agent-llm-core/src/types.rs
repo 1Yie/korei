@@ -24,7 +24,33 @@ pub struct ImageRef {
     pub media_type: String,
 }
 
+/// Sniff an image MIME type from leading magic bytes so misnamed files carry
+/// their true media type on strict vision wires (e.g. Anthropic rejects a WebP
+/// labelled `image/jpeg`). Returns `None` when the header matches no known
+/// raster image signature.
+pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    None
+}
+
 impl ImageRef {
+    /// Maximum raw image file size accepted for wire framing (20 MiB).
+    pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
     /// Build a ref for `path` — `None` when the extension isn't an image
     /// type we can frame.
     pub fn for_path(path: PathBuf) -> Option<Self> {
@@ -48,18 +74,28 @@ impl ImageRef {
 
     /// Read the file and frame it as `data:<mime>;base64,<bytes>` — the
     /// shape every vision-capable wire protocol accepts. `None` when the
-    /// file is gone or over the provider-size bound (20MB is the widest
-    /// common cap — Anthropic 5MB is tighter but rare).
+    /// file is gone, empty, or over [`Self::MAX_IMAGE_BYTES`]. Uses sniffed
+    /// magic-byte MIME when available so misnamed files do not fail strict
+    /// provider validation.
     pub fn data_url(&self) -> Option<String> {
-        const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+        use std::io::Read as _;
         let meta = std::fs::metadata(&self.path).ok()?;
-        if meta.len() > MAX_IMAGE_BYTES {
+        if !meta.is_file() || meta.len() == 0 || meta.len() > Self::MAX_IMAGE_BYTES {
             return None;
         }
-        let bytes = std::fs::read(&self.path).ok()?;
+        let mut bytes = Vec::with_capacity(meta.len().min(Self::MAX_IMAGE_BYTES) as usize);
+        std::fs::File::open(&self.path)
+            .ok()?
+            .take(Self::MAX_IMAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.is_empty() || bytes.len() as u64 > Self::MAX_IMAGE_BYTES {
+            return None;
+        }
+        let mime = sniff_image_mime(&bytes).unwrap_or(&self.media_type);
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-        Some(format!("data:{};base64,{}", self.media_type, b64))
+        Some(format!("data:{mime};base64,{b64}"))
     }
 }
 
