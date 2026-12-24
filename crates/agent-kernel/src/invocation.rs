@@ -1686,7 +1686,12 @@ impl<'turn> InvocationGateway<'turn> {
         outcome.ui_type = ui_type.map(str::to_string);
         outcome.images = images;
         outcome.content = content;
-        outcome.status = InvocationStatus::Succeeded;
+        // A command can finish with diagnostics even when dispatch succeeded.
+        outcome.status = match ui_type {
+            Some("command_failed") => InvocationStatus::Failed,
+            Some("command_timeout") => InvocationStatus::TimedOut,
+            _ => InvocationStatus::Succeeded,
+        };
         Ok((resolved.class(), args))
     }
 

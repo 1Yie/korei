@@ -574,9 +574,22 @@ async fn exec(
         });
     // Refill a slot whenever any item completes, even if the first read
     // is slow. Only the final report needs to preserve submission order.
+    // Reserve a fair share per item before completed results accumulate. A
+    // short result must not retain the capacity of its original allocation.
+    let per_item = (MAX_BATCH_OUTPUT - 512) / streams.len() - 128;
     let collected = futures::stream::iter(streams.enumerate())
         .map(|(index, job)| async move { (index, job.await) })
         .buffer_unordered(MAX_BATCH_CONCURRENCY)
+        .map(|(i, mut item)| {
+            if item.body.len() > per_item {
+                let end = item.body.floor_char_boundary(per_item - 64);
+                item.body = format!(
+                    "{}\n… [batch item truncated; call directly]",
+                    &item.body[..end]
+                );
+            }
+            (i, item)
+        })
         .collect::<Vec<_>>();
     tokio::pin!(collected);
     let watch = async {
