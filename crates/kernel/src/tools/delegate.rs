@@ -469,9 +469,7 @@ pub fn deliver_child_decision(
     let UiEvent::ApprovalRequested { actions, .. } = &pending.event else {
         return false;
     };
-    if (approved
-        && !actions.is_empty()
-        && !actions.iter().any(|a| Some(&a.id) == action.as_ref()))
+    if (approved && !actions.is_empty() && !actions.iter().any(|a| Some(&a.id) == action.as_ref()))
         || (action.is_some() && (!approved || actions.is_empty()))
     {
         return false;
@@ -2974,7 +2972,13 @@ mod tests {
             true,
             Some("bogus_action".into())
         ));
-        assert!(!deliver_child_decision(ChildOwner(501), 88, 9001, true, None));
+        assert!(!deliver_child_decision(
+            ChildOwner(501),
+            88,
+            9001,
+            true,
+            None
+        ));
         assert!(slot.lock().unwrap().is_none());
         // Valid action succeeds and consumes the route.
         assert!(deliver_child_decision(

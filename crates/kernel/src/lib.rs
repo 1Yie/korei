@@ -8,10 +8,10 @@
 //! Stage 4 scope: `AgentState` machine + `SessionActor` + `channels` — the
 //! ReAct loop runs headless on a scripted provider (`cargo test -p agent-kernel`).
 
+pub mod approval;
 pub mod channels;
 pub mod code_mode;
 pub mod compaction;
-pub mod approval;
 pub mod engine;
 pub mod hooks;
 pub mod invocation_scope;
