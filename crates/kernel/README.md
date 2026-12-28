@@ -220,7 +220,7 @@ cancellation; awaited close establishes drain completion.
 
 ## Tool invocation events
 
-[`UiEvent`](../agent-ipc/src/events.rs) correlates queued, started and finished
+[`UiEvent`](../ipc/src/events.rs) correlates queued, started and finished
 tool events with `call_id`. The engine announces a round before dispatch, and a
 queued call can finish without starting when cancellation ends the round.
 Consumers match invocation identity rather than tool name. Nested batch calls

@@ -6,7 +6,7 @@ wire fields.
 
 | Subject                           | Home                                                              |
 | --------------------------------- | ----------------------------------------------------------------- |
-| Kernel and host integration       | [agent-kernel](../crates/agent-kernel/README.md)                  |
+| Kernel and host integration       | [agent-kernel](../crates/kernel/README.md)                        |
 | Current cross-package design      | `docs/design/`                                                    |
 | Procedures                        | `docs/guides/`                                                    |
 | Exact cross-package facts         | `docs/reference/`                                                 |

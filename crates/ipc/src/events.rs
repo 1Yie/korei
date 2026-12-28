@@ -2,7 +2,7 @@
 //!
 //! `AgentEvent` (sampler→session feedback) is kernel-internal, carries
 //! `agent_llm::StreamChunk` and never crosses a transport — see
-//! `agent-kernel/src/channels.rs`.
+//! `crates/kernel/src/channels.rs`.
 
 use serde::{Deserialize, Serialize};
 

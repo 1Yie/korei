@@ -3,7 +3,7 @@
 //! `UiEvent` lives here, not in the kernel: `agent-kernel` publishes it, the
 //! frontends translate, and no frontend imports kernel types for event shapes.
 //! Commands are each product's own; the kernel's command channel is generic. `AgentEvent` — the kernel-internal sampler→session
-//! feedback — stays in `agent-kernel/src/channels.rs`; it never crosses a
+//! feedback — stays in `crates/kernel/src/channels.rs`; it never crosses a
 //! transport.
 
 pub mod code_mode;

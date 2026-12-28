@@ -1,27 +1,33 @@
 #!/usr/bin/env bash
-# Kernel closure law — the standalone-repo version of check-deps.sh. Needs no
-# product table: it asserts the closure itself. The kernel crates may depend on
-# each other and on nothing else inside this workspace, and their normal
-# dependency tree must stay free of the heavy provider stack.
-#
-# When the kernel moves to its own repository this file moves with it; the
-# product repository keeps scripts/check-deps.sh.
+# Keep the public agent-* names independent of the short source directories.
+# Normal dependencies must stay free of the product and provider stacks.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-declare -A ALLOW=(
-  [agent-ipc]=""
-  [agent-llm-core]=""
-  [agent-tool]="agent-llm-core"
-  [agent-kernel]="agent-ipc agent-llm-core agent-tool"
-)
-# Third-party crates the kernel closure must never pull in.
-FORBIDDEN="rig-core reqwest keyring toml toml_edit"
-
+meta=$(cargo metadata --locked --no-deps --format-version 1)
 fail=0
-meta=$(cargo metadata --no-deps --format-version 1)
-for name in "${!ALLOW[@]}"; do
+dirs=(ipc llm-core tool kernel testkit)
+if [[ $(jq '.packages | length' <<<"$meta") -ne ${#dirs[@]} ]]; then
+  echo "FAIL  workspace packages and kernel dependency rules differ"
+  fail=1
+fi
+for dir in "${dirs[@]}"; do
+  name="agent-$dir"
+  case "$dir" in
+    ipc|llm-core) allowed="" ;;
+    tool|testkit) allowed="agent-llm-core" ;;
+    kernel) allowed="agent-ipc agent-llm-core agent-tool" ;;
+  esac
+  if ! jq -e --arg n "$name" --arg dir "$dir" '
+    def portable: split("\\") | join("/");
+    ((.workspace_root | portable) + "/crates/" + $dir + "/Cargo.toml") as $path
+    | any(.packages[]; .name == $n and (.manifest_path | portable) == $path)
+  ' <<<"$meta" >/dev/null; then
+    echo "FAIL  expected $name in crates/$dir"
+    fail=1
+    continue
+  fi
   deps=$(jq -r --arg n "$name" '
     ([.packages[].name] | unique) as $ws
     | .packages[] | select(.name == $n)
@@ -29,13 +35,13 @@ for name in "${!ALLOW[@]}"; do
         | select(.kind != "dev" and (.name as $d | $ws | index($d)))
         | .name ] | unique | join(" ")' <<<"$meta")
   for dep in $deps; do
-    if [[ " ${ALLOW[$name]} " != *" $dep "* ]]; then
-      echo "FAIL  $name -> $dep is outside the kernel closure (allowed: ${ALLOW[$name]:-none})"
+    if [[ " $allowed " != *" $dep "* ]]; then
+      echo "FAIL  $name -> $dep is outside the kernel closure (allowed: ${allowed:-none})"
       fail=1
     fi
   done
-  tree=$(cargo tree -p "$name" -e normal --prefix none 2>/dev/null | awk '{print $1}' | sort -u)
-  for bad in $FORBIDDEN; do
+  tree=$(cargo tree --locked -p "$name" -e normal --prefix none | awk '{print $1}' | sort -u)
+  for bad in rig-core reqwest keyring toml toml_edit; do
     if grep -qx "$bad" <<<"$tree"; then
       echo "FAIL  $name pulls in $bad"
       fail=1

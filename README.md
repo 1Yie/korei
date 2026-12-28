@@ -6,13 +6,17 @@ tools and the rules; korei runs the loop.
 
 ## Crates
 
-| crate                                           | what it is                                                                           |
-| ----------------------------------------------- | ------------------------------------------------------------------------------------ |
-| [`agent-kernel`](crates/agent-kernel/README.md) | the agent loop: tool dispatch, permissions, context compaction, hooks, subagents     |
-| `agent-llm-core`                                | the provider contract: messages, streaming chunks, `LlmProvider`, retry and sampling |
-| `agent-tool`                                    | the tool contract: `ToolSpec`, `ToolContext`, `Commit`                               |
-| `agent-ipc`                                     | the event and command types a frontend talks to the kernel with                      |
-| `agent-testkit`                                 | a scripted provider for tests                                                        |
+Directories under `crates/` use short names. The [workspace manifest](Cargo.toml)
+declares the paths for dependencies between crates. Cargo consumers keep the
+`agent-*` package names and the corresponding `agent_*` Rust imports.
+
+| Package                                   | Responsibility                                                          |
+| ----------------------------------------- | ----------------------------------------------------------------------- |
+| [`agent-kernel`](crates/kernel/README.md) | Agent loop, tool dispatch, permissions, compaction, hooks and subagents |
+| [`agent-llm-core`](crates/llm-core/)      | `LlmProvider`, messages, streaming chunks, retries and sampling         |
+| [`agent-tool`](crates/tool/)              | Tool contract including `ToolSpec`, `ToolContext` and `Commit`          |
+| [`agent-ipc`](crates/ipc/)                | Events, commands and wire codec                                         |
+| [`agent-testkit`](crates/testkit/)        | Scripted provider for tests                                             |
 
 ## Extending it
 

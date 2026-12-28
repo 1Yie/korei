@@ -3,6 +3,11 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.dependencies]
+agent-ipc = { path = "crates/ipc", version = "0.1.0" }
+agent-llm-core = { path = "crates/llm-core", version = "0.1.0" }
+agent-testkit = { path = "crates/testkit" }
+agent-tool = { path = "crates/tool", version = "0.1.0" }
+
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
 futures = "0.3"
